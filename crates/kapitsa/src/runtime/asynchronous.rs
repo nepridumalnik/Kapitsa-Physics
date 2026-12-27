@@ -523,16 +523,19 @@ mod tests {
         world
     }
 
-    fn step_runner(world: PhysicsWorld, config: SimulationConfig) -> StepRunner {
-        config.validate().expect("valid configuration");
-        StepRunner::new_on_validated(world, config).expect("step runner")
+    fn step_runner(
+        world: PhysicsWorld,
+        config: SimulationConfig,
+    ) -> Result<StepRunner, StepRunnerError> {
+        config.validate()?;
+        StepRunner::new_on_validated(world, config)
     }
 
     #[test]
-    fn async_step_runs_on_the_pool_and_shutdown_returns_the_world() {
+    fn async_step_runs_on_the_pool_and_shutdown_returns_the_world() -> Result<(), StepRunnerError> {
         let runtime = runtime();
         runtime.block_on(async {
-            let mut simulation = step_runner(world(), SimulationConfig::default());
+            let mut simulation = step_runner(world(), SimulationConfig::default())?;
             let config = simulation.config().clone();
             let mut expected = world();
             expected
@@ -559,12 +562,13 @@ mod tests {
                 .expect("shutdown should finish before the Tokio runtime")
                 .expect("worker pool should shut down");
             assert_eq!(world.body_count(), 4);
-        });
-        drop(runtime);
+            Ok(())
+        })
     }
 
     #[test]
-    fn cancelling_sharded_force_source_step_keeps_the_world_and_in_flight_result() {
+    fn cancelling_sharded_force_source_step_keeps_the_world_and_in_flight_result()
+    -> Result<(), StepRunnerError> {
         let runtime = runtime();
         runtime.block_on(async {
             let mut force_world = PhysicsWorld::new();
@@ -594,7 +598,7 @@ mod tests {
                 },
                 ..SimulationConfig::default()
             };
-            let mut simulation = step_runner(force_world, config);
+            let mut simulation = step_runner(force_world, config)?;
             simulation
                 .set_active_workers(4)
                 .expect("activate sharded step path");
@@ -634,7 +638,8 @@ mod tests {
                     .linear_velocity(),
                 Vec3::Y / 60.0
             );
-        });
+            Ok(())
+        })
     }
 
     #[test]
@@ -670,7 +675,7 @@ mod tests {
     }
 
     #[test]
-    fn worker_config_caps_the_pool_and_active_parallelism() {
+    fn worker_config_caps_the_pool_and_active_parallelism() -> Result<(), StepRunnerError> {
         let runtime = runtime();
         runtime.block_on(async {
             let config = SimulationConfig {
@@ -680,7 +685,7 @@ mod tests {
                 },
                 ..SimulationConfig::default()
             };
-            let mut simulation = step_runner(world(), config);
+            let mut simulation = step_runner(world(), config)?;
             assert_eq!(simulation.max_workers(), 2);
             assert!(simulation.set_active_workers(3).is_err());
             simulation
@@ -690,11 +695,12 @@ mod tests {
             assert_eq!(stats.active_workers, 2);
             assert_eq!(simulation.metrics().rayon_pool_size, Some(2));
             simulation.shutdown().await.expect("clean shutdown");
-        });
+            Ok(())
+        })
     }
 
     #[test]
-    fn parallel_integration_error_keeps_the_world_unmodified() {
+    fn parallel_integration_error_keeps_the_world_unmodified() -> Result<(), StepRunnerError> {
         let runtime = runtime();
         runtime.block_on(async {
             let mut world = world();
@@ -720,7 +726,7 @@ mod tests {
                 },
                 ..SimulationConfig::default()
             };
-            let mut simulation = step_runner(world, config);
+            let mut simulation = step_runner(world, config)?;
             simulation
                 .set_active_workers(2)
                 .expect("worker limit should permit two workers");
@@ -741,6 +747,7 @@ mod tests {
                     })
             );
             simulation.shutdown().await.expect("clean shutdown");
-        });
+            Ok(())
+        })
     }
 }

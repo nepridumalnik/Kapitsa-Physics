@@ -146,6 +146,10 @@ when physics stops. `request_stop()` signals shutdown immediately. Only await
 `stop()` off the frame path. The default service uses dedicated Rayon threads
 so a stopped or busy simulation cannot occupy Tokio's blocking slots.
 
+If the coordinator is cancelled or unwinds, its exit guard closes the service
+and wakes snapshot waiters. An unverified worker failure prohibits restarting
+the same world under either policy.
+
 ### Step watchdog
 
 Set `Simulation::builder().step_timeout(duration)` to a positive wall-clock
