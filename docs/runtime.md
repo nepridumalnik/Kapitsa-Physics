@@ -163,7 +163,7 @@ minimum can run down to the recovery floor; an unsafe interval is never enlarged
 | `CollisionError::CcdLimitExceeded` | Retry the rolled-back interval with a strictly smaller safe step, within the retry budget. |
 | Other known collision, integration, force, gravity or aerodynamic input failures | Block for corrective input; retain the original cause. |
 | `WorkerFailed` without proven world integrity, invalid step results, weld-split failure or unknown cause | Fatal; preserve the last snapshot and do not retry an uncertain world. |
-| Verified transient worker failure with an intact world | Bounded retry with backoff. Current Rayon dispatch does not expose such a verified transient failure. |
+| Verified worker failure with a restored world | Replace the owned pool or reset the executor budget on a host-owned pool, then retry with bounded backoff. |
 | Physical bound below the recovery floor or exhausted retries | Block without spinning or accumulating new demand; a relevant mutation permits reevaluation. |
 
 `RecoveryStatus` distinguishes healthy, retrying, blocked and fatal states from
@@ -175,6 +175,15 @@ a physics failure. In resilient mode admission can fall below the legacy 30% flo
 `discarded_simulation_demand` reports requested time not admitted and
 `discarded_demand_saturated` indicates that its duration overflowed. The debt cap
 and absolute horizon limit admission; discarded time is never counted as simulated.
+
+Before an adaptive resilient attempt, the worker checkpoints mutable simulation
+state in memory after commands. This includes motion and pending forces, joint
+slots, contact history, warm starts, published loads and events. Geometry, sources
+and other read-only data stay in the same exclusively owned world. Derived caches
+are rebuilt on recovery. Storage scales with bodies, joints, contact history and
+published loads. Automatic weld splitting and pending or managed cooking can change
+topology or signal external consumers, so a worker failure there is fatal. Lost
+ownership is always fatal. `worker_restarts` counts executor replacements.
 
 Commands are applied once at a boundary, not replayed on retries. A one-shot force
 survives rejected attempts until a successful step consumes it; persistent sources

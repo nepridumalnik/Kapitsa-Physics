@@ -116,6 +116,7 @@ impl From<Error> for StepRunnerError {
 struct StepRunner {
     state: EngineState,
     dispatch: Option<RayonExecutor>,
+    owns_pool: bool,
     config: SimulationConfig,
     adaptive: AdaptiveScheduler,
     #[cfg(test)]
@@ -143,7 +144,7 @@ impl StepRunner {
         let worker_count = config.workers.resolve_max_workers(available);
         // Long-lived workers must not monopolize the host's blocking slots.
         let executor = RayonExecutor::dedicated(worker_count)?;
-        Self::with_executor_validated(world, config, executor)
+        Self::with_executor_validated(world, config, executor, true)
     }
 
     fn new_with_executor(
@@ -152,13 +153,14 @@ impl StepRunner {
         executor: RayonExecutor,
     ) -> Result<Self, StepRunnerError> {
         config.validate()?;
-        Self::with_executor_validated(world, config, executor)
+        Self::with_executor_validated(world, config, executor, false)
     }
 
     fn with_executor_validated(
         world: PhysicsWorld,
         config: SimulationConfig,
         executor: RayonExecutor,
+        owns_pool: bool,
     ) -> Result<Self, StepRunnerError> {
         let worker_count = executor.worker_count();
         let max_workers = config.workers.resolve_max_workers(worker_count);
@@ -170,6 +172,7 @@ impl StepRunner {
         Ok(Self {
             state: EngineState::Available(engine),
             dispatch: Some(dispatch),
+            owns_pool,
             config,
             adaptive,
             #[cfg(test)]
@@ -278,6 +281,21 @@ impl StepRunner {
         let world = engine.into_world();
         drop(self.dispatch.take());
         Ok(world)
+    }
+
+    fn rebuild_executor(&mut self) -> Result<(), StepRunnerError> {
+        let EngineState::Available(engine) = &mut self.state else {
+            return Err(StepRunnerError::WorldUnavailable);
+        };
+        let old = self.dispatch.as_ref().ok_or(StepRunnerError::WorldLost)?;
+        let replacement = if self.owns_pool {
+            RayonExecutor::dedicated(old.worker_count())?
+        } else {
+            old.fresh_budget()
+        };
+        engine.replace_executor(replacement.clone());
+        self.dispatch = Some(replacement);
+        Ok(())
     }
 
     fn start_step(&mut self, physics_dt: f64) -> Result<(), StepRunnerError> {
@@ -392,10 +410,11 @@ impl StepRunner {
                 .set_budget_status(status.budget_warning, status.overloaded);
         }
         self.last_metrics = output.engine.metrics().clone();
+        let restored = output.engine.take_restored();
         self.state = EngineState::Available(output.engine);
         output
             .result
-            .map_err(|error| StepRunnerError::Physics(error, false))
+            .map_err(|error| StepRunnerError::Physics(error, restored))
     }
 
     #[cfg(test)]

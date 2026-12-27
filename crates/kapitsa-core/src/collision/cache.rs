@@ -29,6 +29,7 @@ struct CachedImpulse {
 }
 
 /// Transactional warm-start cache for regenerated contact manifolds.
+#[derive(Clone)]
 pub(crate) struct ContactCache {
     current: HashMap<ContactKey, CachedImpulse>,
     next: HashMap<ContactKey, CachedImpulse>,

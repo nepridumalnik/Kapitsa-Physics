@@ -34,6 +34,8 @@ pub struct RayonPool {
 pub struct RayonExecutor {
     pool: Arc<ThreadPool>,
     spare_workers: Arc<AtomicUsize>,
+    #[cfg(all(test, feature = "service"))]
+    pub(crate) fail_chunks: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,10 +116,7 @@ impl RayonPool {
     pub fn executor(&self) -> Result<RayonExecutor, RayonPoolError> {
         self.pool
             .as_ref()
-            .map(|pool| RayonExecutor {
-                pool: Arc::clone(pool),
-                spare_workers: Arc::new(AtomicUsize::new(pool.current_num_threads() - 1)),
-            })
+            .map(|pool| RayonExecutor::from_pool(Arc::clone(pool)))
             .ok_or(RayonPoolError::PoolAlreadyShutDown)
     }
 
@@ -204,6 +203,10 @@ impl StepExecutor for RayonExecutor {
             return Err(ExecutionError::InvalidChunkLayout);
         }
         self.for_chunks(values, chunk_size, 0, &operation);
+        #[cfg(all(test, feature = "service"))]
+        if self.fail_chunks {
+            return Err(ExecutionError::InvalidChunkLayout);
+        }
         Ok(())
     }
 
@@ -239,12 +242,19 @@ impl RayonExecutor {
         Arc::downgrade(&self.pool)
     }
 
+    #[cfg(feature = "service")]
+    pub(super) fn fresh_budget(&self) -> Self {
+        Self::from_pool(Arc::clone(&self.pool))
+    }
+
     /// Creates an independent worker budget over an existing Rayon pool.
     pub fn from_pool(pool: Arc<ThreadPool>) -> Self {
         let spare = pool.current_num_threads().saturating_sub(1);
         Self {
             pool,
             spare_workers: Arc::new(AtomicUsize::new(spare)),
+            #[cfg(all(test, feature = "service"))]
+            fail_chunks: false,
         }
     }
     fn for_chunks<T: Send, F: Fn(usize, &mut [T]) + Send + Sync>(

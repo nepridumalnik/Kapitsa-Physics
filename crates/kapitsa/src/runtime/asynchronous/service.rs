@@ -1236,6 +1236,16 @@ async fn run_simulation_loop(
                             if let Some(deadline) =
                                 Instant::now().checked_add(config.worker_retry_backoff)
                             {
+                                if let Err(failure) = simulation.rebuild_executor() {
+                                    metrics.send_modify(|value| {
+                                        value.recovery_status =
+                                            RecoveryStatus::Fatal(step_error_for_result(&failure));
+                                    });
+                                    return Err(failure.into());
+                                }
+                                metrics.send_modify(|value| {
+                                    value.worker_restarts = value.worker_restarts.saturating_add(1);
+                                });
                                 retry = Some((physics_step, retries + 1, cause.clone()));
                                 metrics.send_modify(|value| {
                                     value.recovery_status = RecoveryStatus::Retrying {
@@ -3199,6 +3209,7 @@ mod tests {
         }
         assert_eq!(simulation.client().snapshot().step(), 0);
         let pending = simulation.metrics();
+        assert_eq!(pending.worker_restarts, 1);
         assert!(matches!(
             pending.recovery_status,
             RecoveryStatus::Retrying { retry_count: 1, .. }
@@ -3356,8 +3367,7 @@ mod tests {
         let first_id = client.try_submit(first)?;
         tokio::task::yield_now().await;
         tokio::time::advance(Duration::from_millis(10)).await;
-        let rejected =
-            tokio::time::timeout(Duration::from_secs(1), results.next_result()).await??;
+        let rejected = await_worker(results.next_result()).await??;
         assert_eq!(rejected.batch_id, first_id);
         let cause = rejected
             .result
@@ -3698,6 +3708,47 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn restored_worker_rebuilds_executor_without_replaying_impulse()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut settings = config(100);
+        settings.time_step_policy = TimeStepPolicy::Adaptive(AdaptiveTimeStepConfig::default());
+        settings.step_recovery_policy =
+            StepRecoveryPolicy::Resilient(crate::runtime::RecoveryConfig::default());
+        let mut simulation = Simulation::new_from_config(settings)?;
+        simulation.set_time_horizon(Some(Duration::from_millis(10)));
+        let runner = simulation.simulation.as_mut().ok_or("runner")?;
+        let mass = MassProperties::new(1.0, Vec3::ZERO, Mat3::IDENTITY)?;
+        let body = runner
+            .world_mut()?
+            .add_body(RigidBody::new_dynamic(Transform::identity(), mass)?)?;
+        runner
+            .world_mut()?
+            .set_central_gravity(Some(CentralGravity::new(-Vec3::Y * 100.0, 1.0)?));
+        let super::super::EngineState::Available(engine) = &mut runner.state else {
+            return Err("engine unavailable".into());
+        };
+        let mut faulty = runner.dispatch.as_ref().ok_or("dispatch")?.clone();
+        faulty.fail_chunks = true;
+        engine.replace_executor(faulty);
+        let client = simulation.client();
+        let mut results = client.subscribe_batch_results();
+        simulation.start()?;
+        let mut batch = client.commands();
+        batch.apply_impulse(body, Vec3::X);
+        let id = client.try_submit(batch)?;
+        let response = await_worker(results.next_result()).await??;
+        assert_eq!(response.batch_id, id);
+        response.result?;
+        simulation.stop().await?;
+        assert_eq!(simulation.metrics().worker_restarts, 1);
+        assert_eq!(simulation.metrics().total_retries, 1);
+        let snapshot = client.snapshot();
+        assert_eq!(snapshot.step(), 1);
+        assert_eq!(snapshot.body(body).ok_or("body")?.linear_velocity().x, 1.0);
+        Ok(())
+    }
+
     #[tokio::test(start_paused = true)]
     async fn unverified_worker_failure_is_fatal_instead_of_retried()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -3822,7 +3873,7 @@ mod tests {
         simulation.start()?;
         tokio::task::yield_now().await;
         tokio::time::advance(Duration::from_millis(10)).await;
-        let event = tokio::time::timeout(Duration::from_secs(1), events.next_batch()).await??;
+        let event = await_worker(events.next_batch()).await??;
         assert!(!event.events().is_empty());
         let snapshot = client.snapshot();
         let dt = snapshot.simulation_time();
@@ -3889,6 +3940,23 @@ mod tests {
             tick_rate,
             workers,
             ..SimulationConfig::default()
+        }
+    }
+
+    // A paused Tokio clock auto-advances while a dedicated Rayon worker runs.
+    // Wait with the same one-second deadline measured on the worker's clock.
+    async fn await_worker<F: Future>(future: F) -> Result<F::Output, &'static str> {
+        let start = std::time::Instant::now();
+        tokio::pin!(future);
+        loop {
+            tokio::select! {
+                value = &mut future => return Ok(value),
+                _ = tokio::task::yield_now() => {
+                    if start.elapsed() >= Duration::from_secs(1) {
+                        return Err("worker did not complete in one second");
+                    }
+                }
+            }
         }
     }
 

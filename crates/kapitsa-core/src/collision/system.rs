@@ -86,6 +86,25 @@ impl CollisionSystem {
         }
     }
 
+    /// Keep committed contact history and impulses. Solver scratch and spatial
+    /// acceleration structures must be rebuilt after a failed worker.
+    pub(crate) fn checkpoint_from(&mut self, source: &Self) {
+        self.config = source.config;
+        self.events.clone_from(&source.events);
+        self.lifecycle.clone_from(&source.lifecycle);
+        self.contact_cache.clone_from(&source.contact_cache);
+        self.joint_solver_options = source.joint_solver_options;
+        self.joint_impulse_cache
+            .clone_from(&source.joint_impulse_cache);
+        #[cfg(feature = "bench-internals")]
+        {
+            self.joint_light_diagnostics = source.joint_light_diagnostics;
+            self.benchmark_metrics = source.benchmark_metrics;
+            self.joint_metrics = source.joint_metrics;
+            self.step_metrics_committed = source.step_metrics_committed;
+        }
+    }
+
     pub(crate) fn config(&self) -> CollisionConfig {
         self.config
     }

@@ -87,14 +87,14 @@ struct JointImpulse {
     kind: JointKind,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct JointImpulseSlot {
     joint: Option<JointId>,
     impulses: Vec<JointImpulse>,
 }
 
 /// Transactional velocity impulse cache, indexed by the stable joint slot.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct JointImpulseCache {
     current: Vec<JointImpulseSlot>,
     next: Vec<JointImpulseSlot>,
