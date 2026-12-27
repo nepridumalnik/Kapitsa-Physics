@@ -136,6 +136,16 @@ of silently advancing at a larger step. Commands can still change the world in
 this state, and their results remain pending until a later successful step is
 published.
 
+## Nonblocking game frames
+
+Use `snapshot()` for the latest committed state and `try_submit` for bounded input.
+Poll `try_result()` and each event subscription's `try_batch()` with a finite
+per-frame budget. Empty live streams return `Ok(None)`. Handle lag, shutdown
+and rejected input on the control path. Retain the last snapshot for rendering
+when physics stops. `request_stop()` signals shutdown immediately. Only await
+`stop()` off the frame path. The default service uses dedicated Rayon threads
+so a stopped or busy simulation cannot occupy Tokio's blocking slots.
+
 ## Opt-in resilient adaptive service
 
 Select `StepRecoveryPolicy::Resilient(RecoveryConfig::default())` together with

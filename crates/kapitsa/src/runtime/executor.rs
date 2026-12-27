@@ -224,6 +224,16 @@ impl StepExecutor for RayonExecutor {
 }
 
 impl RayonExecutor {
+    #[cfg(feature = "service")]
+    pub(super) fn dedicated(workers: usize) -> Result<Self, RayonPoolError> {
+        let pool = ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .thread_name(|index| format!("kapitsa-physics-{index}"))
+            .build()
+            .map_err(|_| RayonPoolError::BuildFailed)?;
+        Ok(Self::from_pool(Arc::new(pool)))
+    }
+
     #[cfg(test)]
     pub(super) fn pool_weak(&self) -> std::sync::Weak<ThreadPool> {
         Arc::downgrade(&self.pool)

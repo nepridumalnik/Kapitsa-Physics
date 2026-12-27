@@ -484,7 +484,7 @@ impl Simulation {
     ) -> Result<Self, Error> {
         config.validate().map_err(SimulationError::InvalidConfig)?;
         let runtime = Handle::try_current().map_err(|_| SimulationError::MissingRuntime)?;
-        let simulation = StepRunner::new_on_validated(world, config, runtime.clone())?;
+        let simulation = StepRunner::new_on_validated(world, config)?;
         Self::from_runner(simulation, runtime)
     }
 
@@ -635,15 +635,20 @@ impl Simulation {
         Ok(())
     }
 
-    /// Stops scheduling steps and waits for any active step to finish.
-    pub async fn stop(&mut self) -> Result<(), Error> {
-        let Some(task) = &mut self.task else {
-            return Ok(());
-        };
+    /// Requests shutdown without waiting. Join with stop() on a control task.
+    pub fn request_stop(&self) {
         self.command_tx.send_replace(None);
         if let Some(stop) = &self.stop {
             stop.send_replace(true);
         }
+    }
+
+    /// Stops scheduling steps and waits for any active step to finish.
+    pub async fn stop(&mut self) -> Result<(), Error> {
+        self.request_stop();
+        let Some(task) = &mut self.task else {
+            return Ok(());
+        };
         let joined = task.await;
         self.task = None;
         self.stop = None;
@@ -737,10 +742,7 @@ impl Simulation {
 
 impl Drop for Simulation {
     fn drop(&mut self) {
-        self.command_tx.send_replace(None);
-        if let Some(stop) = &self.stop {
-            stop.send_replace(true);
-        }
+        self.request_stop();
     }
 }
 
@@ -1991,6 +1993,44 @@ mod chunk_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn host_can_poll_two_services_with_one_blocking_slot() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            let mut first = Simulation::builder()
+                .max_workers(1)
+                .spawn_on_tokio(runtime.handle())?;
+            let mut second = Simulation::builder()
+                .max_workers(1)
+                .spawn_on_tokio(runtime.handle())?;
+            let client = second.client();
+            let mut results = client.subscribe_batch_results();
+            let mut collisions = client.subscribe_collision_events();
+            let mut breaks = client.subscribe_joint_break_events();
+            assert!(results.try_result()?.is_none());
+            assert!(collisions.try_batch()?.is_none());
+            assert!(breaks.try_batch()?.is_none());
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while first.metrics().total_steps == 0 || second.metrics().total_steps == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
+            first.request_stop();
+            second.request_stop();
+            assert!(client.snapshot().step() > 0);
+            first.stop().await?;
+            second.stop().await?;
+            assert!(results.try_result().is_err());
+            Ok(())
+        })
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn owned_and_shared_pools_preserve_world_on_gated_stop_and_restart()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -2031,6 +2071,9 @@ mod tests {
             queued.set_linear_velocity(body, Vec3::X);
             let mut results = client.subscribe_batch_results();
             let id = client.try_submit(queued)?;
+            assert!(results.try_result()?.is_none());
+            simulation.request_stop();
+            assert_eq!(client.snapshot().revision(), retained.revision());
             let mut stop = Box::pin(simulation.stop());
             assert!(matches!(poll_once(stop.as_mut()), Poll::Pending));
             drop(stop);

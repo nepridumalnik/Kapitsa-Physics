@@ -34,11 +34,19 @@ fn main() -> Result<(), Box<dyn Error>> {
     simulation.set_time_horizon(Some(Duration::from_millis(100)));
 
     let mut submitted = None;
+    let mut acknowledged = false;
     for frame in 0..100 {
         if frame == 0 {
             let mut commands = physics.commands();
             commands.set_force_source(source, Vec3::ZERO, Vec3::Y);
             submitted = Some(physics.try_submit(commands)?);
+        }
+        if let Some(result) = results.try_result()? {
+            if Some(result.batch_id) != submitted {
+                return Err("unexpected batch result".into());
+            }
+            result.result?;
+            acknowledged = true;
         }
         let snapshot = physics.snapshot();
         if let Some(state) = snapshot.body(body) {
@@ -49,11 +57,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let velocity_before_gravity = control.block_on(async {
-        let result = results.next_result().await?;
-        if Some(result.batch_id) != submitted {
-            return Err("unexpected batch result".into());
+        if !acknowledged {
+            let result =
+                tokio::time::timeout(Duration::from_secs(2), results.next_result()).await??;
+            if Some(result.batch_id) != submitted {
+                return Err("unexpected batch result".into());
+            }
+            result.result?;
         }
-        result.result?;
         tokio::time::timeout(Duration::from_secs(2), async {
             while physics.snapshot().simulation_time() < Duration::from_millis(100) {
                 tokio::time::sleep(Duration::from_millis(1)).await;

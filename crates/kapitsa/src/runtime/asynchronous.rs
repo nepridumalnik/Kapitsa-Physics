@@ -9,12 +9,12 @@ use kapitsa_core::{
     collision::CollisionError,
     world::{PhysicsWorld, StepError},
 };
-use tokio::{runtime::Handle, sync::oneshot};
+use tokio::sync::oneshot;
 
 use super::{
     config::{ConfigError, SimulationConfig},
     engine::StepEngine,
-    executor::{RayonExecutor, RayonPool, RayonPoolError},
+    executor::{RayonExecutor, RayonPoolError},
     metrics::{SimulationMetrics, StepStats},
     planner::{AdaptiveScheduler, WorkerConfigError},
 };
@@ -113,13 +113,8 @@ impl From<Error> for StepRunnerError {
 }
 
 /// Owns a world and runs one fixed step at a time on a reusable Rayon pool.
-///
-/// The pool's workers are hosted by the caller's Tokio blocking pool. Call
-/// [`Self::shutdown`] before stopping that Tokio runtime to await worker exit.
 struct StepRunner {
     state: EngineState,
-    #[allow(dead_code)] // Retains the pool while the simulation is stopped.
-    pool: Option<RayonPool>,
     dispatch: Option<RayonExecutor>,
     config: SimulationConfig,
     adaptive: AdaptiveScheduler,
@@ -140,16 +135,15 @@ impl StepRunner {
     fn new_on_validated(
         world: PhysicsWorld,
         config: SimulationConfig,
-        handle: Handle,
     ) -> Result<Self, StepRunnerError> {
         let available = std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(1)
             .max(1);
         let worker_count = config.workers.resolve_max_workers(available);
-        let pool = RayonPool::new(&handle, worker_count)?;
-        let executor = pool.executor()?;
-        Self::with_executor_validated(world, config, executor, Some(pool))
+        // Long-lived workers must not monopolize the host's blocking slots.
+        let executor = RayonExecutor::dedicated(worker_count)?;
+        Self::with_executor_validated(world, config, executor)
     }
 
     fn new_with_executor(
@@ -158,14 +152,13 @@ impl StepRunner {
         executor: RayonExecutor,
     ) -> Result<Self, StepRunnerError> {
         config.validate()?;
-        Self::with_executor_validated(world, config, executor, None)
+        Self::with_executor_validated(world, config, executor)
     }
 
     fn with_executor_validated(
         world: PhysicsWorld,
         config: SimulationConfig,
         executor: RayonExecutor,
-        pool: Option<RayonPool>,
     ) -> Result<Self, StepRunnerError> {
         let worker_count = executor.worker_count();
         let max_workers = config.workers.resolve_max_workers(worker_count);
@@ -176,7 +169,6 @@ impl StepRunner {
         let last_metrics = engine.metrics().clone();
         Ok(Self {
             state: EngineState::Available(engine),
-            pool,
             dispatch: Some(dispatch),
             config,
             adaptive,
@@ -285,10 +277,6 @@ impl StepRunner {
         };
         let world = engine.into_world();
         drop(self.dispatch.take());
-        if let Some(pool) = self.pool.as_mut() {
-            pool.shutdown().await?;
-        }
-        self.pool = None;
         Ok(world)
     }
 
@@ -438,11 +426,7 @@ mod tests {
         world::{PhysicsWorld, StepError},
     };
     use kapitsa_math::{Mat3, Quat, Vec3};
-    use tokio::{
-        runtime::{Builder, Handle},
-        sync::oneshot,
-        time::timeout,
-    };
+    use tokio::{runtime::Builder, sync::oneshot, time::timeout};
 
     use crate::runtime::{SimulationConfig, WorkerConfig, executor::RayonPool};
 
@@ -476,12 +460,7 @@ mod tests {
 
     fn step_runner(world: PhysicsWorld, config: SimulationConfig) -> StepRunner {
         config.validate().expect("valid configuration");
-        StepRunner::new_on_validated(
-            world,
-            config,
-            Handle::try_current().expect("host runtime is entered"),
-        )
-        .expect("step runner")
+        StepRunner::new_on_validated(world, config).expect("step runner")
     }
 
     #[test]

@@ -190,12 +190,21 @@ impl PhysicsBatchResults {
     }
 
     fn try_result_after_stop(&mut self) -> Result<PhysicsBatchResult, Error> {
+        self.try_result()?
+            .ok_or_else(|| PhysicsBatchResultStreamError::NotRunning.into())
+    }
+
+    /// Polls one acknowledgement without waiting for a step or another command.
+    /// Empty live streams return None. Lag and shutdown are reported explicitly.
+    pub fn try_result(&mut self) -> Result<Option<PhysicsBatchResult>, Error> {
+        let running = self.running.borrow().is_some();
         match self.receiver.try_recv() {
-            Ok(result) => Ok(result),
+            Ok(result) => Ok(Some(result)),
             Err(broadcast::error::TryRecvError::Lagged(missed_results)) => Err(Error::from(
                 PhysicsBatchResultStreamError::Lagged { missed_results },
             )
             .with_lagged_batches(missed_results)),
+            Err(broadcast::error::TryRecvError::Empty) if running => Ok(None),
             Err(broadcast::error::TryRecvError::Empty) => {
                 Err(PhysicsBatchResultStreamError::NotRunning.into())
             }
@@ -226,23 +235,32 @@ impl JointBreakEvents {
         Self { receiver, running }
     }
 
+    /// Polls one committed batch without waiting. Reports lag and shutdown.
+    pub fn try_batch(&mut self) -> Result<Option<JointBreakEventBatch>, Error> {
+        let running = self.running.borrow().is_some();
+        match self.receiver.try_recv() {
+            Ok(batch) => Ok(Some(batch)),
+            Err(broadcast::error::TryRecvError::Lagged(missed_batches)) => Err(Error::from(
+                JointBreakEventStreamError::Lagged { missed_batches },
+            )
+            .with_lagged_batches(missed_batches)),
+            Err(broadcast::error::TryRecvError::Empty) if running => Ok(None),
+            Err(broadcast::error::TryRecvError::Empty) => {
+                Err(JointBreakEventStreamError::NotRunning.into())
+            }
+            Err(broadcast::error::TryRecvError::Closed) => {
+                Err(JointBreakEventStreamError::ChannelClosed.into())
+            }
+        }
+    }
+
     /// Waits for the next committed joint-break batch and reports lost batches.
     pub async fn next_batch(&mut self) -> Result<JointBreakEventBatch, Error> {
         loop {
             if self.running.borrow().is_none() {
-                return match self.receiver.try_recv() {
-                    Ok(batch) => Ok(batch),
-                    Err(broadcast::error::TryRecvError::Lagged(missed_batches)) => Err(
-                        Error::from(JointBreakEventStreamError::Lagged { missed_batches })
-                            .with_lagged_batches(missed_batches),
-                    ),
-                    Err(broadcast::error::TryRecvError::Empty) => {
-                        Err(JointBreakEventStreamError::NotRunning.into())
-                    }
-                    Err(broadcast::error::TryRecvError::Closed) => {
-                        Err(JointBreakEventStreamError::ChannelClosed.into())
-                    }
-                };
+                return self
+                    .try_batch()?
+                    .ok_or_else(|| JointBreakEventStreamError::NotRunning.into());
             }
             tokio::select! {
                 batch = self.receiver.recv() => match batch {
@@ -276,6 +294,25 @@ impl CollisionEvents {
         Self { receiver, running }
     }
 
+    /// Polls one committed batch without waiting. Reports lag and shutdown.
+    pub fn try_batch(&mut self) -> Result<Option<CollisionEventBatch>, Error> {
+        let running = self.running.borrow().is_some();
+        match self.receiver.try_recv() {
+            Ok(batch) => Ok(Some(batch)),
+            Err(broadcast::error::TryRecvError::Lagged(missed_batches)) => Err(Error::from(
+                CollisionEventStreamError::Lagged { missed_batches },
+            )
+            .with_lagged_batches(missed_batches)),
+            Err(broadcast::error::TryRecvError::Empty) if running => Ok(None),
+            Err(broadcast::error::TryRecvError::Empty) => {
+                Err(CollisionEventStreamError::NotRunning.into())
+            }
+            Err(broadcast::error::TryRecvError::Closed) => {
+                Err(CollisionEventStreamError::ChannelClosed.into())
+            }
+        }
+    }
+
     /// Waits for the next committed event batch.
     ///
     /// Returns `Lagged` with the number of discarded batches instead of hiding loss.
@@ -284,19 +321,9 @@ impl CollisionEvents {
     pub async fn next_batch(&mut self) -> Result<CollisionEventBatch, Error> {
         loop {
             if self.running.borrow().is_none() {
-                return match self.receiver.try_recv() {
-                    Ok(batch) => Ok(batch),
-                    Err(broadcast::error::TryRecvError::Lagged(missed_batches)) => Err(
-                        Error::from(CollisionEventStreamError::Lagged { missed_batches })
-                            .with_lagged_batches(missed_batches),
-                    ),
-                    Err(broadcast::error::TryRecvError::Empty) => {
-                        Err(CollisionEventStreamError::NotRunning.into())
-                    }
-                    Err(broadcast::error::TryRecvError::Closed) => {
-                        Err(CollisionEventStreamError::ChannelClosed.into())
-                    }
-                };
+                return self
+                    .try_batch()?
+                    .ok_or_else(|| CollisionEventStreamError::NotRunning.into());
             }
             tokio::select! {
                 batch = self.receiver.recv() => match batch {
