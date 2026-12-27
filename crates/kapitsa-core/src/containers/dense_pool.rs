@@ -42,7 +42,7 @@ impl fmt::Display for DensePoolError {
 
 impl std::error::Error for DensePoolError {}
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Slot {
     generation: u32,
     state: SlotState,
@@ -68,6 +68,15 @@ pub(crate) struct InsertCheckpoint {
     values_len: usize,
     slots_len: usize,
     free_head: Option<u32>,
+}
+
+impl<T: Clone> DensePool<T> {
+    pub(crate) fn checkpoint_from(&mut self, source: &Self) {
+        self.values.clone_from(&source.values);
+        self.dense_to_slot.clone_from(&source.dense_to_slot);
+        self.slots.clone_from(&source.slots);
+        self.free_head = source.free_head;
+    }
 }
 
 impl<T> DensePool<T> {

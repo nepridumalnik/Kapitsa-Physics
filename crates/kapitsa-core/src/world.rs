@@ -184,6 +184,9 @@ mod aerodynamics {
 mod aerodynamics_tests;
 mod assembly_aerodynamics;
 mod ccd;
+mod checkpoint;
+#[doc(hidden)]
+pub use checkpoint::StepCheckpoint;
 mod chunk;
 mod cluster;
 mod error;
@@ -565,6 +568,7 @@ struct ForceSourceBodyUpdate {
     prepared: BodyMotion,
 }
 
+#[derive(Clone)]
 struct JointEntry {
     target_a: JointTarget,
     target_b: JointTarget,

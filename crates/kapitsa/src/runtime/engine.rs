@@ -24,6 +24,8 @@ pub(crate) struct StepEngine<E: StepExecutor> {
     active_workers: usize,
     rayon_pool_size: Option<usize>,
     bucket_buffers: Vec<Vec<BodyStep>>,
+    checkpoint: Option<Box<kapitsa_core::world::StepCheckpoint>>,
+    restored: bool,
     recent_step_durations: VecDeque<Duration>,
     metrics: SimulationMetrics,
 }
@@ -60,6 +62,8 @@ impl<E: StepExecutor> StepEngine<E> {
             active_workers: 1,
             rayon_pool_size: None,
             bucket_buffers: Vec::new(),
+            checkpoint: None,
+            restored: false,
             recent_step_durations: VecDeque::with_capacity(METRICS_WINDOW),
             metrics,
         }
@@ -183,14 +187,61 @@ impl<E: StepExecutor> StepEngine<E> {
         })
     }
 
+    pub(super) fn take_restored(&mut self) -> bool {
+        std::mem::take(&mut self.restored)
+    }
+
+    pub(super) fn replace_executor(&mut self, mut executor: E) {
+        executor.set_parallelism(self.active_workers);
+        self.executor = executor;
+        self.bucket_buffers.clear();
+    }
+
+    pub(super) fn isolated_bodies(&self) -> &[kapitsa_core::world::BodyId] {
+        self.checkpoint
+            .as_ref()
+            .map_or(&[], |checkpoint| checkpoint.isolated_bodies())
+    }
+
+    pub(super) fn clear_isolation(&mut self) {
+        if let Some(checkpoint) = &mut self.checkpoint {
+            checkpoint.clear_isolation();
+        }
+    }
+
+    pub(super) fn isolate(&mut self, cause: &Error) -> bool {
+        self.checkpoint
+            .as_mut()
+            .is_some_and(|checkpoint| checkpoint.isolate(&self.world, cause))
+    }
+
+    fn advance(&mut self, dt: f64, workers: usize, buckets: Option<usize>) -> Result<(), Error> {
+        let shards = buckets.map(|count| &mut self.bucket_buffers[..count]);
+        if matches!(
+            self.config.step_recovery_policy,
+            super::StepRecoveryPolicy::Resilient(_)
+        ) {
+            let checkpoint = self.checkpoint.get_or_insert_with(Default::default);
+            let (result, restored) =
+                checkpoint.advance(&mut self.world, dt, &self.executor, workers, shards);
+            self.restored = restored;
+            return result;
+        }
+        match shards {
+            Some(shards) => self
+                .world
+                .step_with_shards(dt, shards, &self.executor, workers),
+            None => self.world.step_with_executor(dt, &self.executor, workers),
+        }
+    }
+
     fn run_step(&mut self, physics_dt: f64) -> Result<(), Error> {
+        self.restored = false;
         kapitsa_core::hydrodynamics::HydrodynamicsTask.execute(&self.world);
         let body_count = self.world.body_count();
         let worker_count = self.active_workers.min(body_count).max(1);
         if worker_count <= 1 {
-            return self
-                .world
-                .step_with_executor(physics_dt, &self.executor, worker_count);
+            return self.advance(physics_dt, worker_count, None);
         }
 
         let mut active_bodies = 0;
@@ -204,9 +255,7 @@ impl<E: StepExecutor> StepEngine<E> {
             }
         }
         if active_bodies <= threshold {
-            return self
-                .world
-                .step_with_executor(physics_dt, &self.executor, worker_count);
+            return self.advance(physics_dt, worker_count, None);
         }
 
         let max_buckets = worker_count.saturating_mul(self.config.scheduler.max_batches_per_worker);
@@ -224,9 +273,7 @@ impl<E: StepExecutor> StepEngine<E> {
                 })?;
             self.bucket_buffers.resize_with(bucket_count, Vec::new);
         }
-        let buckets = &mut self.bucket_buffers[..bucket_count];
-        self.world
-            .step_with_shards(physics_dt, buckets, &self.executor, worker_count)
+        self.advance(physics_dt, worker_count, Some(bucket_count))
     }
 }
 

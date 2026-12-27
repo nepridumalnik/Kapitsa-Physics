@@ -9,12 +9,12 @@ use kapitsa_core::{
     collision::CollisionError,
     world::{PhysicsWorld, StepError},
 };
-use tokio::{runtime::Handle, sync::oneshot};
+use tokio::sync::oneshot;
 
 use super::{
     config::{ConfigError, SimulationConfig},
     engine::StepEngine,
-    executor::{RayonExecutor, RayonPool, RayonPoolError},
+    executor::{RayonExecutor, RayonPoolError},
     metrics::{SimulationMetrics, StepStats},
     planner::{AdaptiveScheduler, WorkerConfigError},
 };
@@ -113,14 +113,11 @@ impl From<Error> for StepRunnerError {
 }
 
 /// Owns a world and runs one fixed step at a time on a reusable Rayon pool.
-///
-/// The pool's workers are hosted by the caller's Tokio blocking pool. Call
-/// [`Self::shutdown`] before stopping that Tokio runtime to await worker exit.
 struct StepRunner {
     state: EngineState,
-    #[allow(dead_code)] // Retains the pool while the simulation is stopped.
-    pool: Option<RayonPool>,
     dispatch: Option<RayonExecutor>,
+    owns_pool: bool,
+    step_timeout: Option<Duration>,
     config: SimulationConfig,
     adaptive: AdaptiveScheduler,
     #[cfg(test)]
@@ -140,16 +137,15 @@ impl StepRunner {
     fn new_on_validated(
         world: PhysicsWorld,
         config: SimulationConfig,
-        handle: Handle,
     ) -> Result<Self, StepRunnerError> {
         let available = std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(1)
             .max(1);
         let worker_count = config.workers.resolve_max_workers(available);
-        let pool = RayonPool::new(&handle, worker_count)?;
-        let executor = pool.executor()?;
-        Self::with_executor_validated(world, config, executor, Some(pool))
+        // Long-lived workers must not monopolize the host's blocking slots.
+        let executor = RayonExecutor::dedicated(worker_count)?;
+        Self::with_executor_validated(world, config, executor, true)
     }
 
     fn new_with_executor(
@@ -158,14 +154,14 @@ impl StepRunner {
         executor: RayonExecutor,
     ) -> Result<Self, StepRunnerError> {
         config.validate()?;
-        Self::with_executor_validated(world, config, executor, None)
+        Self::with_executor_validated(world, config, executor, false)
     }
 
     fn with_executor_validated(
         world: PhysicsWorld,
         config: SimulationConfig,
         executor: RayonExecutor,
-        pool: Option<RayonPool>,
+        owns_pool: bool,
     ) -> Result<Self, StepRunnerError> {
         let worker_count = executor.worker_count();
         let max_workers = config.workers.resolve_max_workers(worker_count);
@@ -176,8 +172,9 @@ impl StepRunner {
         let last_metrics = engine.metrics().clone();
         Ok(Self {
             state: EngineState::Available(engine),
-            pool,
             dispatch: Some(dispatch),
+            owns_pool,
+            step_timeout: None,
             config,
             adaptive,
             #[cfg(test)]
@@ -217,12 +214,23 @@ impl StepRunner {
         }
     }
 
-    fn world_mut(&mut self) -> Result<&mut PhysicsWorld, StepRunnerError> {
+    fn engine_mut(&mut self) -> Result<&mut StepEngine<RayonExecutor>, StepRunnerError> {
         match &mut self.state {
-            EngineState::Available(engine) => Ok(engine.world_mut()),
+            EngineState::Available(engine) => Ok(engine),
             EngineState::InFlight { .. } => Err(StepRunnerError::WorldUnavailable),
             EngineState::Lost => Err(StepRunnerError::WorldLost),
         }
+    }
+
+    fn isolated_bodies(&self) -> &[kapitsa_core::world::BodyId] {
+        match &self.state {
+            EngineState::Available(engine) => engine.isolated_bodies(),
+            _ => &[],
+        }
+    }
+
+    fn world_mut(&mut self) -> Result<&mut PhysicsWorld, StepRunnerError> {
+        Ok(self.engine_mut()?.world_mut())
     }
 
     fn config(&self) -> &SimulationConfig {
@@ -267,6 +275,9 @@ impl StepRunner {
         if let EngineState::Available(engine) = &mut self.state {
             engine.set_runtime_status(state, simulation_time_debt);
             self.last_metrics = engine.metrics().clone();
+        } else {
+            self.last_metrics.state = state;
+            self.last_metrics.simulation_time_debt = simulation_time_debt;
         }
     }
 
@@ -285,11 +296,22 @@ impl StepRunner {
         };
         let world = engine.into_world();
         drop(self.dispatch.take());
-        if let Some(pool) = self.pool.as_mut() {
-            pool.shutdown().await?;
-        }
-        self.pool = None;
         Ok(world)
+    }
+
+    fn rebuild_executor(&mut self) -> Result<(), StepRunnerError> {
+        let EngineState::Available(engine) = &mut self.state else {
+            return Err(StepRunnerError::WorldUnavailable);
+        };
+        let old = self.dispatch.as_ref().ok_or(StepRunnerError::WorldLost)?;
+        let replacement = if self.owns_pool {
+            RayonExecutor::dedicated(old.worker_count())?
+        } else {
+            old.fresh_budget()
+        };
+        engine.replace_executor(replacement.clone());
+        self.dispatch = Some(replacement);
+        Ok(())
     }
 
     fn start_step(&mut self, physics_dt: f64) -> Result<(), StepRunnerError> {
@@ -329,6 +351,10 @@ impl StepRunner {
             .as_ref()
             .ok_or(StepRunnerError::WorldLost)?
             .spawn(move || {
+                // A queued job may outlive its delivery deadline.
+                if result_sender.is_closed() {
+                    return;
+                }
                 #[cfg(test)]
                 if let Some((entered, release)) = step_gate {
                     let _ = entered.send(());
@@ -375,7 +401,33 @@ impl StepRunner {
             EngineState::InFlight {
                 receiver,
                 started_at,
-            } => ((&mut *receiver).await, *started_at),
+            } => {
+                let received = if let Some(limit) = self.step_timeout {
+                    // The coordinator owns the timer, independently of Rayon's queue.
+                    // Keep the original deadline if the waiting future is cancelled.
+                    let remaining = limit.saturating_sub(started_at.elapsed());
+                    match tokio::time::timeout(remaining, &mut *receiver).await {
+                        Ok(received) if started_at.elapsed() < limit => received,
+                        _ => {
+                            // Drop the only receiver. A late worker still owns its
+                            // world and cannot commit into this service or publish.
+                            self.state = EngineState::Lost;
+                            self.dispatch = None;
+                            self.last_metrics.watchdog_expired = true;
+                            return Err(StepRunnerError::Physics(
+                                Error::new(
+                                    kapitsa_core::ErrorKind::Runtime,
+                                    "physics step watchdog expired before result delivery",
+                                ),
+                                false,
+                            ));
+                        }
+                    }
+                } else {
+                    (&mut *receiver).await
+                };
+                (received, *started_at)
+            }
             EngineState::Available(_) => return Err(StepRunnerError::WorldUnavailable),
             EngineState::Lost => return Err(StepRunnerError::WorldLost),
         };
@@ -404,10 +456,11 @@ impl StepRunner {
                 .set_budget_status(status.budget_warning, status.overloaded);
         }
         self.last_metrics = output.engine.metrics().clone();
+        let restored = output.engine.take_restored();
         self.state = EngineState::Available(output.engine);
         output
             .result
-            .map_err(|error| StepRunnerError::Physics(error, false))
+            .map_err(|error| StepRunnerError::Physics(error, restored))
     }
 
     #[cfg(test)]
@@ -438,11 +491,7 @@ mod tests {
         world::{PhysicsWorld, StepError},
     };
     use kapitsa_math::{Mat3, Quat, Vec3};
-    use tokio::{
-        runtime::{Builder, Handle},
-        sync::oneshot,
-        time::timeout,
-    };
+    use tokio::{runtime::Builder, sync::oneshot, time::timeout};
 
     use crate::runtime::{SimulationConfig, WorkerConfig, executor::RayonPool};
 
@@ -474,21 +523,19 @@ mod tests {
         world
     }
 
-    fn step_runner(world: PhysicsWorld, config: SimulationConfig) -> StepRunner {
-        config.validate().expect("valid configuration");
-        StepRunner::new_on_validated(
-            world,
-            config,
-            Handle::try_current().expect("host runtime is entered"),
-        )
-        .expect("step runner")
+    fn step_runner(
+        world: PhysicsWorld,
+        config: SimulationConfig,
+    ) -> Result<StepRunner, StepRunnerError> {
+        config.validate()?;
+        StepRunner::new_on_validated(world, config)
     }
 
     #[test]
-    fn async_step_runs_on_the_pool_and_shutdown_returns_the_world() {
+    fn async_step_runs_on_the_pool_and_shutdown_returns_the_world() -> Result<(), StepRunnerError> {
         let runtime = runtime();
         runtime.block_on(async {
-            let mut simulation = step_runner(world(), SimulationConfig::default());
+            let mut simulation = step_runner(world(), SimulationConfig::default())?;
             let config = simulation.config().clone();
             let mut expected = world();
             expected
@@ -515,12 +562,13 @@ mod tests {
                 .expect("shutdown should finish before the Tokio runtime")
                 .expect("worker pool should shut down");
             assert_eq!(world.body_count(), 4);
-        });
-        drop(runtime);
+            Ok(())
+        })
     }
 
     #[test]
-    fn cancelling_sharded_force_source_step_keeps_the_world_and_in_flight_result() {
+    fn cancelling_sharded_force_source_step_keeps_the_world_and_in_flight_result()
+    -> Result<(), StepRunnerError> {
         let runtime = runtime();
         runtime.block_on(async {
             let mut force_world = PhysicsWorld::new();
@@ -550,7 +598,7 @@ mod tests {
                 },
                 ..SimulationConfig::default()
             };
-            let mut simulation = step_runner(force_world, config);
+            let mut simulation = step_runner(force_world, config)?;
             simulation
                 .set_active_workers(4)
                 .expect("activate sharded step path");
@@ -590,7 +638,8 @@ mod tests {
                     .linear_velocity(),
                 Vec3::Y / 60.0
             );
-        });
+            Ok(())
+        })
     }
 
     #[test]
@@ -626,7 +675,7 @@ mod tests {
     }
 
     #[test]
-    fn worker_config_caps_the_pool_and_active_parallelism() {
+    fn worker_config_caps_the_pool_and_active_parallelism() -> Result<(), StepRunnerError> {
         let runtime = runtime();
         runtime.block_on(async {
             let config = SimulationConfig {
@@ -636,7 +685,7 @@ mod tests {
                 },
                 ..SimulationConfig::default()
             };
-            let mut simulation = step_runner(world(), config);
+            let mut simulation = step_runner(world(), config)?;
             assert_eq!(simulation.max_workers(), 2);
             assert!(simulation.set_active_workers(3).is_err());
             simulation
@@ -646,11 +695,12 @@ mod tests {
             assert_eq!(stats.active_workers, 2);
             assert_eq!(simulation.metrics().rayon_pool_size, Some(2));
             simulation.shutdown().await.expect("clean shutdown");
-        });
+            Ok(())
+        })
     }
 
     #[test]
-    fn parallel_integration_error_keeps_the_world_unmodified() {
+    fn parallel_integration_error_keeps_the_world_unmodified() -> Result<(), StepRunnerError> {
         let runtime = runtime();
         runtime.block_on(async {
             let mut world = world();
@@ -676,7 +726,7 @@ mod tests {
                 },
                 ..SimulationConfig::default()
             };
-            let mut simulation = step_runner(world, config);
+            let mut simulation = step_runner(world, config)?;
             simulation
                 .set_active_workers(2)
                 .expect("worker limit should permit two workers");
@@ -697,6 +747,7 @@ mod tests {
                     })
             );
             simulation.shutdown().await.expect("clean shutdown");
-        });
+            Ok(())
+        })
     }
 }

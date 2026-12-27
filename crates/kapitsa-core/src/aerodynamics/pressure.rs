@@ -1063,6 +1063,7 @@ pub fn evaluate_prepared_mesh_by_owner_with_model(
 /// Owners are preconfigured and strictly sorted so patch lookup is O(log K).
 /// Once created, evaluation does not allocate. This workspace alone is not a
 /// complete part-load ledger; the world stages it transactionally when needed.
+#[derive(Clone)]
 pub struct OwnerPressureWorkspace {
     published: Vec<(super::geometry::GeometryOwner, PressureWrench)>,
     scratch: Vec<(super::geometry::GeometryOwner, PressureWrench)>,

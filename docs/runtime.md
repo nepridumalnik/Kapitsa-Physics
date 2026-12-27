@@ -136,6 +136,36 @@ of silently advancing at a larger step. Commands can still change the world in
 this state, and their results remain pending until a later successful step is
 published.
 
+## Nonblocking game frames
+
+Use `snapshot()` for the latest committed state and `try_submit` for bounded input.
+Poll `try_result()` and each event subscription's `try_batch()` with a finite
+per-frame budget. Empty live streams return `Ok(None)`. Handle lag, shutdown
+and rejected input on the control path. Retain the last snapshot for rendering
+when physics stops. `request_stop()` signals shutdown immediately. Only await
+`stop()` off the frame path. The default service uses dedicated Rayon threads
+so a stopped or busy simulation cannot occupy Tokio's blocking slots.
+
+If the coordinator is cancelled or unwinds, its exit guard closes the service
+and wakes snapshot waiters. An unverified worker failure prohibits restarting
+the same world under either policy.
+
+### Step watchdog
+
+Set `Simulation::builder().step_timeout(duration)` to a positive wall-clock
+budget appropriate for the host. This is optional for fixed and adaptive
+services. The Tokio coordinator times each dispatched attempt, including
+Rayon queue delay. Pauses, horizon waits, retry backoff and blocked input
+do not arm the timer. The coordinator and its timer driver must stay runnable.
+
+On expiry, stop sending commands and keep rendering the last snapshot.
+`metrics().watchdog_expired` is true, the lifecycle becomes `Error` and
+`recovery_status` becomes `Fatal`. Awaiting `stop()` reports the failure
+without waiting for that worker. The expired world cannot restart. An overdue
+worker cannot publish another snapshot or events into this service. A thread
+already inside a computation may continue holding resources. This is not
+process isolation and cannot contain an abort or stack overflow.
+
 ## Opt-in resilient adaptive service
 
 Select `StepRecoveryPolicy::Resilient(RecoveryConfig::default())` together with
@@ -153,7 +183,7 @@ minimum can run down to the recovery floor; an unsafe interval is never enlarged
 | `CollisionError::CcdLimitExceeded` | Retry the rolled-back interval with a strictly smaller safe step, within the retry budget. |
 | Other known collision, integration, force, gravity or aerodynamic input failures | Block for corrective input; retain the original cause. |
 | `WorkerFailed` without proven world integrity, invalid step results, weld-split failure or unknown cause | Fatal; preserve the last snapshot and do not retry an uncertain world. |
-| Verified transient worker failure with an intact world | Bounded retry with backoff. Current Rayon dispatch does not expose such a verified transient failure. |
+| Verified worker failure with a restored world | Replace the owned pool or reset the executor budget on a host-owned pool, then retry with bounded backoff. |
 | Physical bound below the recovery floor or exhausted retries | Block without spinning or accumulating new demand; a relevant mutation permits reevaluation. |
 
 `RecoveryStatus` distinguishes healthy, retrying, blocked and fatal states from
@@ -165,6 +195,29 @@ a physics failure. In resilient mode admission can fall below the legacy 30% flo
 `discarded_simulation_demand` reports requested time not admitted and
 `discarded_demand_saturated` indicates that its duration overflowed. The debt cap
 and absolute horizon limit admission; discarded time is never counted as simulated.
+
+Before an adaptive resilient attempt, the worker checkpoints mutable simulation
+state in memory after commands. This includes motion and pending forces, joint
+slots, contact history, warm starts, published loads and events. Geometry, sources
+and other read-only data stay in the same exclusively owned world. Derived caches
+are rebuilt on recovery. Storage scales with bodies, joints, contact history and
+published loads. Automatic weld splitting and pending or managed cooking can change
+topology or signal external consumers, so a worker failure there is fatal. Lost
+ownership is always fatal. `worker_restarts` counts executor replacements.
+
+### Optional island isolation
+
+`RecoveryConfig::builder().isolate_independent_islands(true).build()` lets
+realtime worlds retry a rejected step with a failing joint component held at
+its prior state. Only typed local integration overflow, gravity singularity or
+overflow, force-source overflow and selected body model errors qualify. The
+entire enabled joint component must be free of colliders, clusters and static
+anchors, with other moving bodies outside it. Unknown or global errors, strict
+worlds and uncertain topology retain the normal blocking or fatal policy.
+Isolation consumes the same retry budget. No forces are consumed by held bodies.
+`snapshot.isolated_bodies()` lists their IDs. Simulation time still progresses
+for other bodies. A successful mutation clears isolation for reevaluation,
+without integrating missed time. Check `metrics.last_failure` for the cause.
 
 Commands are applied once at a boundary, not replayed on retries. A one-shot force
 survives rejected attempts until a successful step consumes it; persistent sources

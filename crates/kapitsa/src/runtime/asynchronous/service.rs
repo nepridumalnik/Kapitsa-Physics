@@ -33,13 +33,38 @@ use crate::runtime::{
     SimulationState, StepRecoveryPolicy, TimeStepPolicy,
     adaptive_step::{StepChoice, choose_scheduled_step},
     executor::RayonExecutor,
-    recovery::{RetryDecision, classify, decide},
+    recovery::{FailureClass, RetryDecision, classify, decide},
 };
 
 struct ServiceTaskOutput {
     simulation: StepRunner,
     simulation_time: Duration,
     result: Result<(), SimulationError>,
+}
+
+// Constructed before spawn, so cancellation before the first poll is covered.
+struct ServiceGuard {
+    commands: watch::Sender<Option<mpsc::Sender<CommandRequest>>>,
+    metrics: watch::Sender<SimulationMetrics>,
+    completed: bool,
+}
+
+impl Drop for ServiceGuard {
+    fn drop(&mut self) {
+        self.commands.send_replace(None);
+        if !self.completed {
+            let cause = Error::new(
+                ErrorKind::Runtime,
+                "physics coordinator terminated unexpectedly",
+            );
+            self.metrics.send_modify(|value| {
+                value.state = SimulationState::Error;
+                value.actual_time_multiplier = 0.0;
+                value.last_failure = Some(cause.clone());
+                value.recovery_status = RecoveryStatus::Fatal(cause);
+            });
+        }
+    }
 }
 
 struct RuntimeControl {
@@ -174,6 +199,7 @@ pub struct SimulationBuilder {
     oriented_aerodynamic_cavities: bool,
     config: SimulationConfig,
     invalid_worker_count: bool,
+    step_timeout: Option<Duration>,
     time_horizon: Option<Duration>,
     central_gravity: Option<kapitsa_core::gravity::CentralGravity>,
 }
@@ -288,6 +314,13 @@ impl SimulationBuilder {
         self
     }
 
+    /// Sets the watchdog deadline from dispatch to receipt of one step, including
+    /// queue time. Disabled by default. Expiry permanently stops this world.
+    pub fn step_timeout(mut self, timeout: Duration) -> Self {
+        self.step_timeout = Some(timeout);
+        self
+    }
+
     /// Limits the number of workers used by this simulation.
     pub fn max_workers(mut self, workers: usize) -> Self {
         self.invalid_worker_count = workers == 0;
@@ -316,6 +349,7 @@ impl SimulationBuilder {
             world.set_mesh_pressure_model(model);
         }
         let mut simulation = Simulation::new_with_world(world, self.config)?;
+        simulation.configure_watchdog(self.step_timeout)?;
         simulation.set_time_horizon(self.time_horizon);
         simulation.start()?;
         Ok(simulation)
@@ -372,6 +406,7 @@ impl SimulationBuilder {
             StepRunner::new_with_executor(world, self.config, RayonExecutor::from_pool(pool))?;
         let mut simulation = Simulation::from_runner(runner, runtime)?;
         simulation.owned_runtime = owned_runtime;
+        simulation.configure_watchdog(self.step_timeout)?;
         simulation.set_time_horizon(self.time_horizon);
         simulation.start()?;
         Ok(simulation)
@@ -484,7 +519,7 @@ impl Simulation {
     ) -> Result<Self, Error> {
         config.validate().map_err(SimulationError::InvalidConfig)?;
         let runtime = Handle::try_current().map_err(|_| SimulationError::MissingRuntime)?;
-        let simulation = StepRunner::new_on_validated(world, config, runtime.clone())?;
+        let simulation = StepRunner::new_on_validated(world, config)?;
         Self::from_runner(simulation, runtime)
     }
 
@@ -528,6 +563,23 @@ impl Simulation {
         })
     }
 
+    fn configure_watchdog(&mut self, timeout: Option<Duration>) -> Result<(), Error> {
+        if timeout
+            .is_some_and(|limit| limit.is_zero() || Instant::now().checked_add(limit).is_none())
+        {
+            return Err(Error::new(
+                ErrorKind::Validation,
+                "step timeout must be a positive representable duration",
+            ));
+        }
+        let runner = self
+            .simulation
+            .as_mut()
+            .ok_or(SimulationError::TaskRequiresStop)?;
+        runner.step_timeout = timeout;
+        Ok(())
+    }
+
     /// Starts clock-driven stepping on the configured Tokio runtime.
     pub fn start(&mut self) -> Result<(), Error> {
         if let Some(task) = &self.task {
@@ -554,6 +606,7 @@ impl Simulation {
                 simulation.metrics().total_steps,
                 self.simulation_time,
             );
+            snapshot.set_isolated_bodies(simulation.isolated_bodies());
             snapshot.set_revision(next_publication_revision(&self.snapshot_tx)?);
             Arc::new(snapshot)
         };
@@ -576,8 +629,11 @@ impl Simulation {
         initial_metrics.adaptive_step_limited = false;
         self.metrics_tx.send_replace(initial_metrics);
 
-        let metrics_tx = self.metrics_tx.clone();
-        let command_state_tx = self.command_tx.clone();
+        let mut guard = ServiceGuard {
+            commands: self.command_tx.clone(),
+            metrics: self.metrics_tx.clone(),
+            completed: false,
+        };
         let snapshot_tx = self.snapshot_tx.clone();
         let events = SimulationEvents {
             collisions: self.collision_events_tx.clone(),
@@ -598,20 +654,19 @@ impl Simulation {
                     time_multiplier,
                     time_horizon,
                 },
-                &metrics_tx,
+                &guard.metrics,
                 &snapshot_tx,
                 &events,
                 &mut simulation_time,
             )
             .await;
-            command_state_tx.send_replace(None);
             let state = if result.is_ok() {
                 SimulationState::Stopped
             } else {
                 SimulationState::Error
             };
             simulation.set_runtime_status(state, Duration::ZERO);
-            metrics_tx.send_modify(|metrics| {
+            guard.metrics.send_modify(|metrics| {
                 let requested_multiplier = metrics.requested_time_multiplier;
                 let actual_multiplier = metrics.actual_time_multiplier;
                 let adaptive_step_limited = metrics.adaptive_step_limited;
@@ -621,11 +676,17 @@ impl Simulation {
                 *metrics = simulation.metrics().clone();
                 metrics.copy_runtime_diagnostics_from(&previous);
                 metrics.requested_time_multiplier = requested_multiplier;
-                metrics.actual_time_multiplier = actual_multiplier;
+                metrics.actual_time_multiplier = if metrics.watchdog_expired {
+                    0.0
+                } else {
+                    actual_multiplier
+                };
                 metrics.adaptive_step_limited = adaptive_step_limited;
                 metrics.load_speed_factor = load_speed_factor;
                 metrics.recovery_status = recovery_status;
             });
+            guard.completed = true;
+            drop(guard);
             ServiceTaskOutput {
                 simulation,
                 simulation_time,
@@ -635,15 +696,20 @@ impl Simulation {
         Ok(())
     }
 
-    /// Stops scheduling steps and waits for any active step to finish.
-    pub async fn stop(&mut self) -> Result<(), Error> {
-        let Some(task) = &mut self.task else {
-            return Ok(());
-        };
+    /// Requests shutdown without waiting. Join with stop() on a control task.
+    pub fn request_stop(&self) {
         self.command_tx.send_replace(None);
         if let Some(stop) = &self.stop {
             stop.send_replace(true);
         }
+    }
+
+    /// Stops scheduling steps and waits for any active step to finish.
+    pub async fn stop(&mut self) -> Result<(), Error> {
+        self.request_stop();
+        let Some(task) = &mut self.task else {
+            return Ok(());
+        };
         let joined = task.await;
         self.task = None;
         self.stop = None;
@@ -737,10 +803,7 @@ impl Simulation {
 
 impl Drop for Simulation {
     fn drop(&mut self) {
-        self.command_tx.send_replace(None);
-        if let Some(stop) = &self.stop {
-            stop.send_replace(true);
-        }
+        self.request_stop();
     }
 }
 
@@ -882,6 +945,7 @@ async fn run_simulation_loop(
                 }
                 let world = simulation.world().map_err(SimulationError::from)?;
                 let mut snapshot = PhysicsSnapshot::from_world(world, step, *simulation_time);
+                snapshot.set_isolated_bodies(simulation.isolated_bodies());
                 snapshot.set_revision(revision);
                 snapshots.send_replace(Arc::new(snapshot));
                 publish_command_results(commands, events);
@@ -962,6 +1026,7 @@ async fn run_simulation_loop(
             }
             let world = simulation.world().map_err(SimulationError::from)?;
             let mut snapshot = PhysicsSnapshot::from_world(world, step, *simulation_time);
+            snapshot.set_isolated_bodies(simulation.isolated_bodies());
             snapshot.set_revision(revision);
             snapshots.send_replace(Arc::new(snapshot));
             publish_command_results(commands, events);
@@ -1210,7 +1275,7 @@ async fn run_simulation_loop(
                 {
                     let retries = retry.as_ref().map_or(0, |(_, count, _)| *count);
                     let class = classify(cause, simulation.config().error_policy, *intact_worker);
-                    let decision = decide(
+                    let mut decision = decide(
                         class,
                         physics_step,
                         physics_step,
@@ -1218,6 +1283,13 @@ async fn run_simulation_loop(
                         retries,
                         config.max_retries,
                     );
+                    if decision == RetryDecision::Blocked
+                        && config.isolate_independent_islands
+                        && retries < config.max_retries
+                        && simulation.engine_mut()?.isolate(cause)
+                    {
+                        decision = RetryDecision::Retry(physics_step);
+                    }
                     match decision {
                         RetryDecision::Retry(next) => {
                             retry = Some((next, retries + 1, cause.clone()));
@@ -1234,6 +1306,16 @@ async fn run_simulation_loop(
                             if let Some(deadline) =
                                 Instant::now().checked_add(config.worker_retry_backoff)
                             {
+                                if let Err(failure) = simulation.rebuild_executor() {
+                                    metrics.send_modify(|value| {
+                                        value.recovery_status =
+                                            RecoveryStatus::Fatal(step_error_for_result(&failure));
+                                    });
+                                    return Err(failure.into());
+                                }
+                                metrics.send_modify(|value| {
+                                    value.worker_restarts = value.worker_restarts.saturating_add(1);
+                                });
                                 retry = Some((physics_step, retries + 1, cause.clone()));
                                 metrics.send_modify(|value| {
                                     value.recovery_status = RecoveryStatus::Retrying {
@@ -1269,15 +1351,13 @@ async fn run_simulation_loop(
                         RetryDecision::Fatal => {}
                     }
                 }
-                publish_failed_command_results(
-                    commands,
-                    events,
-                    attempted_step,
-                    step_error_for_result(&error),
-                );
-                if resilient {
+                publish_failed_command_results(commands, events, attempted_step, failure.clone());
+                if resilient
+                    || classify(&failure, simulation.config().error_policy, false)
+                        == FailureClass::Fatal
+                {
                     metrics.send_modify(|value| {
-                        value.recovery_status = RecoveryStatus::Fatal(step_error_for_result(&error))
+                        value.recovery_status = RecoveryStatus::Fatal(failure)
                     });
                 }
                 return Err(error.into());
@@ -1303,6 +1383,7 @@ async fn run_simulation_loop(
                 }
             };
             snapshot.rebuild(world, simulation.metrics().total_steps, *simulation_time);
+            snapshot.set_isolated_bodies(simulation.isolated_bodies());
             snapshot.set_revision(revision);
             let previous_snapshot = snapshots.send_replace(Arc::new(snapshot));
             PhysicsSnapshot::recycle(previous_snapshot, &mut reusable_snapshot);
@@ -1747,6 +1828,11 @@ fn apply_queued_commands(
         }
         processed_commands += command_count;
     }
+    if mutated {
+        // Commands may have repaired the failure or joined two components.
+        // Re-evaluate the entire world before admitting any new isolated step.
+        simulation.engine_mut()?.clear_isolation();
+    }
     Ok(mutated)
 }
 
@@ -1991,6 +2077,163 @@ mod chunk_tests;
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn cancelled_coordinator_closes_waiters_before_first_poll()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut simulation = Simulation::new_from_config(config(100))?;
+        let mut client = simulation.client();
+        simulation.start()?;
+        let original = client.snapshot();
+        simulation.task.as_ref().ok_or("task")?.abort();
+        let next = tokio::time::timeout(Duration::from_secs(1), client.next_snapshot()).await?;
+        assert!(next.is_err());
+        assert_eq!(simulation.state(), SimulationState::Error);
+        assert!(matches!(
+            simulation.metrics().recovery_status,
+            RecoveryStatus::Fatal(_)
+        ));
+        assert!(std::sync::Arc::ptr_eq(&original, &client.snapshot()));
+        assert!(simulation.stop().await.is_err());
+        assert!(simulation.start().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn watchdog_detaches_stalled_worker_and_rejects_late_publication()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+        for resilient in [true, false] {
+            let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build()?);
+            let mut builder = Simulation::builder()
+                .frequency(100)
+                .time_horizon(Duration::ZERO)
+                .step_timeout(Duration::from_millis(100));
+            if resilient {
+                builder = builder
+                    .time_step_policy(TimeStepPolicy::Adaptive(AdaptiveTimeStepConfig::default()))
+                    .step_recovery_policy(StepRecoveryPolicy::Resilient(
+                        crate::runtime::RecoveryConfig::default(),
+                    ));
+            }
+            let mut simulation = builder
+                .spawn_on_tokio_and_rayon(&tokio::runtime::Handle::current(), pool.clone())?;
+            let client = simulation.client();
+            let id = client.add_body(dynamic_body()).await?;
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            assert!(!simulation.metrics().watchdog_expired);
+            simulation.stop().await?;
+            let (entered, entered_rx) = oneshot::channel();
+            let (release, release_rx) = mpsc::channel();
+            simulation
+                .simulation
+                .as_mut()
+                .ok_or("runner")?
+                .gate_next_step(entered, release_rx);
+            simulation.set_time_horizon(Some(Duration::from_millis(10)));
+            simulation.start()?;
+            let original = client.snapshot();
+            let mut results = client.subscribe_batch_results();
+            let mut applied = client.commands();
+            applied.apply_impulse(id, Vec3::X);
+            let first = client.try_submit(applied)?;
+            tokio::time::timeout(Duration::from_secs(2), entered_rx).await??;
+            let mut queued = client.commands();
+            queued.apply_impulse(id, Vec3::Y);
+            let second = client.try_submit(queued)?;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while simulation.state() != SimulationState::Error {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
+            let metrics = simulation.metrics();
+            assert!(metrics.watchdog_expired);
+            assert!(matches!(metrics.recovery_status, RecoveryStatus::Fatal(_)));
+            assert_eq!(metrics.total_attempts, 1);
+            assert_eq!(metrics.total_steps, 0);
+            let failed = results.try_result()?.ok_or("missing applied result")?;
+            assert_eq!(failed.batch_id, first);
+            assert_eq!(
+                failed.result.err().ok_or("missing failure")?.failed_step(),
+                Some(1)
+            );
+            let rejected = results.try_result()?.ok_or("missing queued result")?;
+            assert_eq!(rejected.batch_id, second);
+            assert_eq!(
+                rejected
+                    .result
+                    .err()
+                    .ok_or("missing rejection")?
+                    .failed_step(),
+                None
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), simulation.stop())
+                    .await?
+                    .is_err()
+            );
+            assert!(simulation.start().is_err());
+            release.send(())?;
+            let (done, completed) = oneshot::channel();
+            pool.spawn(move || {
+                let _ = done.send(());
+            });
+            tokio::time::timeout(Duration::from_secs(1), completed).await??;
+            assert!(Arc::ptr_eq(&original, &client.snapshot()));
+            assert_eq!(simulation.metrics().total_steps, 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn watchdog_rejects_invalid_deadlines() {
+        for limit in [Duration::ZERO, Duration::MAX] {
+            let started = Simulation::builder()
+                .max_workers(1)
+                .step_timeout(limit)
+                .spawn_on_tokio(&tokio::runtime::Handle::current());
+            assert!(started.is_err());
+        }
+    }
+
+    #[test]
+    fn host_can_poll_two_services_with_one_blocking_slot() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            let mut first = Simulation::builder()
+                .max_workers(1)
+                .spawn_on_tokio(runtime.handle())?;
+            let mut second = Simulation::builder()
+                .max_workers(1)
+                .spawn_on_tokio(runtime.handle())?;
+            let client = second.client();
+            let mut results = client.subscribe_batch_results();
+            let mut collisions = client.subscribe_collision_events();
+            let mut breaks = client.subscribe_joint_break_events();
+            assert!(results.try_result()?.is_none());
+            assert!(collisions.try_batch()?.is_none());
+            assert!(breaks.try_batch()?.is_none());
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while first.metrics().total_steps == 0 || second.metrics().total_steps == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
+            first.request_stop();
+            second.request_stop();
+            assert!(client.snapshot().step() > 0);
+            first.stop().await?;
+            second.stop().await?;
+            assert!(results.try_result().is_err());
+            Ok(())
+        })
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn owned_and_shared_pools_preserve_world_on_gated_stop_and_restart()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -2031,6 +2274,9 @@ mod tests {
             queued.set_linear_velocity(body, Vec3::X);
             let mut results = client.subscribe_batch_results();
             let id = client.try_submit(queued)?;
+            assert!(results.try_result()?.is_none());
+            simulation.request_stop();
+            assert_eq!(client.snapshot().revision(), retained.revision());
             let mut stop = Box::pin(simulation.stop());
             assert!(matches!(poll_once(stop.as_mut()), Poll::Pending));
             drop(stop);
@@ -3156,6 +3402,7 @@ mod tests {
         }
         assert_eq!(simulation.client().snapshot().step(), 0);
         let pending = simulation.metrics();
+        assert_eq!(pending.worker_restarts, 1);
         assert!(matches!(
             pending.recovery_status,
             RecoveryStatus::Retrying { retry_count: 1, .. }
@@ -3313,8 +3560,7 @@ mod tests {
         let first_id = client.try_submit(first)?;
         tokio::task::yield_now().await;
         tokio::time::advance(Duration::from_millis(10)).await;
-        let rejected =
-            tokio::time::timeout(Duration::from_secs(1), results.next_result()).await??;
+        let rejected = await_worker(results.next_result()).await??;
         assert_eq!(rejected.batch_id, first_id);
         let cause = rejected
             .result
@@ -3655,33 +3901,144 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn unverified_worker_failure_is_fatal_instead_of_retried()
+    #[tokio::test]
+    async fn independent_failure_keeps_flying_and_corrective_input_rejoins()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut settings = config(100);
+        settings.time_step_policy = TimeStepPolicy::Adaptive(AdaptiveTimeStepConfig::default());
+        settings.step_recovery_policy = StepRecoveryPolicy::Resilient(
+            crate::runtime::RecoveryConfig::builder()
+                .isolate_independent_islands(true)
+                .build(),
+        );
+        let mut simulation = Simulation::new_from_config(settings)?;
+        let world = simulation
+            .simulation
+            .as_mut()
+            .ok_or("runner")?
+            .world_mut()?;
+        let mut bad = RigidBody::new_kinematic(Transform::new(
+            Vec3::X * f64::MAX,
+            kapitsa_math::Quat::IDENTITY,
+        )?);
+        bad.set_linear_velocity(Vec3::X * f64::MAX)?;
+        let id = world.add_body(bad)?;
+        let mut good = dynamic_body();
+        good.set_linear_velocity(Vec3::Y)?;
+        let flying = world.add_body(good)?;
+        let client = simulation.client();
+        simulation.set_time_horizon(Some(Duration::from_millis(20)));
+        simulation.start()?;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while client.snapshot().simulation_time() < Duration::from_millis(20) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        let snapshot = client.snapshot();
+        assert_eq!(snapshot.isolated_bodies(), &[id]);
+        assert_eq!(
+            snapshot.body(id).ok_or("isolated")?.linear_velocity().x,
+            f64::MAX
+        );
+        assert!(
+            snapshot
+                .body(flying)
+                .ok_or("moving")?
+                .transform()
+                .translation()
+                .y
+                > 0.0
+        );
+        assert_eq!(simulation.metrics().total_rejections, 1);
+        client.set_linear_velocity(id, Vec3::ZERO).await?;
+        assert!(client.snapshot().isolated_bodies().is_empty());
+        simulation.set_time_horizon(Some(Duration::from_millis(30)));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while client.snapshot().step() <= snapshot.step() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        simulation.stop().await?;
+        assert_eq!(simulation.metrics().total_rejections, 1);
+        assert_eq!(snapshot.isolated_bodies(), &[id]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restored_worker_rebuilds_executor_without_replaying_impulse()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut settings = config(100);
         settings.time_step_policy = TimeStepPolicy::Adaptive(AdaptiveTimeStepConfig::default());
         settings.step_recovery_policy =
             StepRecoveryPolicy::Resilient(crate::runtime::RecoveryConfig::default());
         let mut simulation = Simulation::new_from_config(settings)?;
-        simulation.simulation.as_mut().ok_or("runner")?.fail_worker = true;
+        simulation.set_time_horizon(Some(Duration::from_millis(10)));
+        let runner = simulation.simulation.as_mut().ok_or("runner")?;
+        let mass = MassProperties::new(1.0, Vec3::ZERO, Mat3::IDENTITY)?;
+        let body = runner
+            .world_mut()?
+            .add_body(RigidBody::new_dynamic(Transform::identity(), mass)?)?;
+        runner
+            .world_mut()?
+            .set_central_gravity(Some(CentralGravity::new(-Vec3::Y * 100.0, 1.0)?));
+        let super::super::EngineState::Available(engine) = &mut runner.state else {
+            return Err("engine unavailable".into());
+        };
+        let mut faulty = runner.dispatch.as_ref().ok_or("dispatch")?.clone();
+        faulty.fail_chunks = true;
+        engine.replace_executor(faulty);
+        let client = simulation.client();
+        let mut results = client.subscribe_batch_results();
         simulation.start()?;
-        tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_millis(10)).await;
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while simulation.state() != SimulationState::Error {
-                tokio::task::yield_now().await;
+        let mut batch = client.commands();
+        batch.apply_impulse(body, Vec3::X);
+        let id = client.try_submit(batch)?;
+        let response = await_worker(results.next_result()).await??;
+        assert_eq!(response.batch_id, id);
+        response.result?;
+        simulation.stop().await?;
+        assert_eq!(simulation.metrics().worker_restarts, 1);
+        assert_eq!(simulation.metrics().total_retries, 1);
+        let snapshot = client.snapshot();
+        assert_eq!(snapshot.step(), 1);
+        assert_eq!(snapshot.body(body).ok_or("body")?.linear_velocity().x, 1.0);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unverified_worker_failure_is_fatal_instead_of_retried()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for resilient in [true, false] {
+            let mut settings = config(100);
+            if resilient {
+                settings.time_step_policy =
+                    TimeStepPolicy::Adaptive(AdaptiveTimeStepConfig::default());
+                settings.step_recovery_policy =
+                    StepRecoveryPolicy::Resilient(crate::runtime::RecoveryConfig::default());
             }
-        })
-        .await?;
-        assert!(matches!(
-            simulation.metrics().recovery_status,
-            RecoveryStatus::Fatal(_)
-        ));
-        assert_eq!(simulation.metrics().total_rejections, 1);
-        assert!(simulation.metrics().last_failure.is_some());
-        assert_eq!(simulation.client().snapshot().step(), 0);
-        assert!(simulation.stop().await.is_err());
-        assert!(simulation.start().is_err());
+            let mut simulation = Simulation::new_from_config(settings)?;
+            simulation.simulation.as_mut().ok_or("runner")?.fail_worker = true;
+            simulation.start()?;
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(10)).await;
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while simulation.state() != SimulationState::Error {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
+            assert!(matches!(
+                simulation.metrics().recovery_status,
+                RecoveryStatus::Fatal(_)
+            ));
+            assert_eq!(simulation.metrics().total_rejections, 1);
+            assert!(simulation.metrics().last_failure.is_some());
+            assert_eq!(simulation.client().snapshot().step(), 0);
+            assert!(simulation.stop().await.is_err());
+            assert!(simulation.start().is_err());
+        }
         Ok(())
     }
 
@@ -3779,7 +4136,7 @@ mod tests {
         simulation.start()?;
         tokio::task::yield_now().await;
         tokio::time::advance(Duration::from_millis(10)).await;
-        let event = tokio::time::timeout(Duration::from_secs(1), events.next_batch()).await??;
+        let event = await_worker(events.next_batch()).await??;
         assert!(!event.events().is_empty());
         let snapshot = client.snapshot();
         let dt = snapshot.simulation_time();
@@ -3846,6 +4203,23 @@ mod tests {
             tick_rate,
             workers,
             ..SimulationConfig::default()
+        }
+    }
+
+    // A paused Tokio clock auto-advances while a dedicated Rayon worker runs.
+    // Wait with the same one-second deadline measured on the worker's clock.
+    async fn await_worker<F: Future>(future: F) -> Result<F::Output, &'static str> {
+        let start = std::time::Instant::now();
+        tokio::pin!(future);
+        loop {
+            tokio::select! {
+                value = &mut future => return Ok(value),
+                _ = tokio::task::yield_now() => {
+                    if start.elapsed() >= Duration::from_secs(1) {
+                        return Err("worker did not complete in one second");
+                    }
+                }
+            }
         }
     }
 

@@ -184,6 +184,7 @@ pub struct RecoveryConfig {
     pub(crate) max_retries: usize,
     pub(crate) max_simulation_debt: Duration,
     pub(crate) worker_retry_backoff: Duration,
+    pub(crate) isolate_independent_islands: bool,
 }
 
 impl Default for RecoveryConfig {
@@ -193,6 +194,7 @@ impl Default for RecoveryConfig {
             max_retries: 8,
             max_simulation_debt: Duration::from_secs(1),
             worker_retry_backoff: Duration::from_millis(10),
+            isolate_independent_islands: false,
         }
     }
 }
@@ -220,6 +222,12 @@ impl RecoveryConfigBuilder {
         self.config.worker_retry_backoff = value;
         self
     }
+    /// Allow a closed, collider-free component with a local failure to stay at
+    /// its last state while other bodies advance. Strict worlds always block.
+    pub fn isolate_independent_islands(mut self, enabled: bool) -> Self {
+        self.config.isolate_independent_islands = enabled;
+        self
+    }
     pub fn build(self) -> RecoveryConfig {
         self.config
     }
@@ -228,6 +236,9 @@ impl RecoveryConfigBuilder {
 impl RecoveryConfig {
     pub fn builder() -> RecoveryConfigBuilder {
         RecoveryConfigBuilder::default()
+    }
+    pub fn isolate_independent_islands(&self) -> bool {
+        self.isolate_independent_islands
     }
     pub fn minimum_step(&self) -> Duration {
         self.minimum_step

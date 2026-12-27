@@ -47,6 +47,11 @@ pub struct SimulationMetrics {
     /// Number of integration attempts, including failed attempts and retries.
     pub total_attempts: u64,
     pub total_retries: u64,
+    /// Executor replacements after a confirmed rollback or pre-dispatch failure.
+    pub worker_restarts: u64,
+    /// The step exceeded the configured dispatch-to-delivery deadline.
+    /// No later result from that worker can be published by this service.
+    pub watchdog_expired: bool,
     pub total_rejections: u64,
     pub consecutive_rejections: u64,
     /// Most recent failure, retained after a later successful step.
@@ -92,6 +97,7 @@ impl SimulationMetrics {
     pub(crate) fn copy_runtime_diagnostics_from(&mut self, source: &Self) {
         self.total_attempts = source.total_attempts;
         self.total_retries = source.total_retries;
+        self.worker_restarts = source.worker_restarts;
         self.total_rejections = source.total_rejections;
         self.consecutive_rejections = source.consecutive_rejections;
         self.last_failure = source.last_failure.clone();

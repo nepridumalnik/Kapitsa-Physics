@@ -33,6 +33,7 @@ pub struct PhysicsSnapshot {
     revision: u64,
     simulation_time: Duration,
     diagnostics: StepDiagnostics,
+    isolated: Vec<BodyId>,
     entries: Vec<SnapshotEntry>,
     index: SnapshotIndex,
 }
@@ -44,6 +45,7 @@ impl PhysicsSnapshot {
             revision: 0,
             simulation_time: Duration::ZERO,
             diagnostics: StepDiagnostics::default(),
+            isolated: Vec::new(),
             entries: Vec::new(),
             index: SnapshotIndex::Sparse(HashMap::new()),
         }
@@ -139,6 +141,16 @@ impl PhysicsSnapshot {
         }
         self.step = step;
         self.simulation_time = simulation_time;
+    }
+
+    /// Sorted IDs held at their previous motion while the remaining world advanced.
+    pub fn isolated_bodies(&self) -> &[BodyId] {
+        &self.isolated
+    }
+
+    pub(crate) fn set_isolated_bodies(&mut self, bodies: &[BodyId]) {
+        self.isolated.clear();
+        self.isolated.extend_from_slice(bodies);
     }
 
     /// Returns the total number of successful steps represented by this snapshot.

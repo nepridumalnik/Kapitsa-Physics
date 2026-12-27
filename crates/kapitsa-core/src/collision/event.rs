@@ -62,6 +62,7 @@ struct ActivePair {
 }
 
 /// Transactional lifecycle state, committed alongside the world step.
+#[derive(Clone)]
 pub(crate) struct CollisionLifecycle {
     active: Vec<ActivePair>,
     next: Vec<ActivePair>,
