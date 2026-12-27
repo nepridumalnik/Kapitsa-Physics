@@ -49,6 +49,9 @@ pub struct SimulationMetrics {
     pub total_retries: u64,
     /// Executor replacements after a confirmed rollback or pre-dispatch failure.
     pub worker_restarts: u64,
+    /// The step exceeded the configured dispatch-to-delivery deadline.
+    /// No later result from that worker can be published by this service.
+    pub watchdog_expired: bool,
     pub total_rejections: u64,
     pub consecutive_rejections: u64,
     /// Most recent failure, retained after a later successful step.

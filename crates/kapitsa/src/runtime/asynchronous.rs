@@ -117,6 +117,7 @@ struct StepRunner {
     state: EngineState,
     dispatch: Option<RayonExecutor>,
     owns_pool: bool,
+    step_timeout: Option<Duration>,
     config: SimulationConfig,
     adaptive: AdaptiveScheduler,
     #[cfg(test)]
@@ -173,6 +174,7 @@ impl StepRunner {
             state: EngineState::Available(engine),
             dispatch: Some(dispatch),
             owns_pool,
+            step_timeout: None,
             config,
             adaptive,
             #[cfg(test)]
@@ -273,6 +275,9 @@ impl StepRunner {
         if let EngineState::Available(engine) = &mut self.state {
             engine.set_runtime_status(state, simulation_time_debt);
             self.last_metrics = engine.metrics().clone();
+        } else {
+            self.last_metrics.state = state;
+            self.last_metrics.simulation_time_debt = simulation_time_debt;
         }
     }
 
@@ -346,6 +351,10 @@ impl StepRunner {
             .as_ref()
             .ok_or(StepRunnerError::WorldLost)?
             .spawn(move || {
+                // A queued job may outlive its delivery deadline.
+                if result_sender.is_closed() {
+                    return;
+                }
                 #[cfg(test)]
                 if let Some((entered, release)) = step_gate {
                     let _ = entered.send(());
@@ -392,7 +401,33 @@ impl StepRunner {
             EngineState::InFlight {
                 receiver,
                 started_at,
-            } => ((&mut *receiver).await, *started_at),
+            } => {
+                let received = if let Some(limit) = self.step_timeout {
+                    // The coordinator owns the timer, independently of Rayon's queue.
+                    // Keep the original deadline if the waiting future is cancelled.
+                    let remaining = limit.saturating_sub(started_at.elapsed());
+                    match tokio::time::timeout(remaining, &mut *receiver).await {
+                        Ok(received) if started_at.elapsed() < limit => received,
+                        _ => {
+                            // Drop the only receiver. A late worker still owns its
+                            // world and cannot commit into this service or publish.
+                            self.state = EngineState::Lost;
+                            self.dispatch = None;
+                            self.last_metrics.watchdog_expired = true;
+                            return Err(StepRunnerError::Physics(
+                                Error::new(
+                                    kapitsa_core::ErrorKind::Runtime,
+                                    "physics step watchdog expired before result delivery",
+                                ),
+                                false,
+                            ));
+                        }
+                    }
+                } else {
+                    (&mut *receiver).await
+                };
+                (received, *started_at)
+            }
             EngineState::Available(_) => return Err(StepRunnerError::WorldUnavailable),
             EngineState::Lost => return Err(StepRunnerError::WorldLost),
         };

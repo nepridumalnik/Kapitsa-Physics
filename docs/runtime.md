@@ -146,6 +146,22 @@ when physics stops. `request_stop()` signals shutdown immediately. Only await
 `stop()` off the frame path. The default service uses dedicated Rayon threads
 so a stopped or busy simulation cannot occupy Tokio's blocking slots.
 
+### Step watchdog
+
+Set `Simulation::builder().step_timeout(duration)` to a positive wall-clock
+budget appropriate for the host. This is optional for fixed and adaptive
+services. The Tokio coordinator times each dispatched attempt, including
+Rayon queue delay. Pauses, horizon waits, retry backoff and blocked input
+do not arm the timer. The coordinator and its timer driver must stay runnable.
+
+On expiry, stop sending commands and keep rendering the last snapshot.
+`metrics().watchdog_expired` is true, the lifecycle becomes `Error` and
+`recovery_status` becomes `Fatal`. Awaiting `stop()` reports the failure
+without waiting for that worker. The expired world cannot restart. An overdue
+worker cannot publish another snapshot or events into this service. A thread
+already inside a computation may continue holding resources. This is not
+process isolation and cannot contain an abort or stack overflow.
+
 ## Opt-in resilient adaptive service
 
 Select `StepRecoveryPolicy::Resilient(RecoveryConfig::default())` together with

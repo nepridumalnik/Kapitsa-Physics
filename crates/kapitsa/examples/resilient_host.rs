@@ -15,7 +15,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut simulation = Simulation::builder()
         .frequency(100)
         .time_step_policy(TimeStepPolicy::Adaptive(AdaptiveTimeStepConfig::default()))
-        .step_recovery_policy(StepRecoveryPolicy::Resilient(RecoveryConfig::default()))
+        .step_timeout(Duration::from_secs(2))
+        .step_recovery_policy(StepRecoveryPolicy::Resilient(
+            RecoveryConfig::builder()
+                .isolate_independent_islands(true)
+                .build(),
+        ))
         .time_horizon(Duration::ZERO)
         .spawn_on_rayon(Arc::clone(&pool))?;
     let physics = simulation.client();
@@ -35,18 +40,30 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let mut submitted = None;
     let mut acknowledged = false;
+    let mut physics_failure = None;
     for frame in 0..100 {
-        if frame == 0 {
-            let mut commands = physics.commands();
-            commands.set_force_source(source, Vec3::ZERO, Vec3::Y);
-            submitted = Some(physics.try_submit(commands)?);
-        }
-        if let Some(result) = results.try_result()? {
-            if Some(result.batch_id) != submitted {
-                return Err("unexpected batch result".into());
-            }
-            result.result?;
-            acknowledged = true;
+        // Keep rendering even if the physics service fails or an input is rejected.
+        if physics_failure.is_none() {
+            let mut poll = || -> Result<(), Box<dyn Error>> {
+                let metrics = simulation.metrics();
+                if metrics.watchdog_expired || metrics.state == kapitsa::SimulationState::Error {
+                    return Err("physics unavailable".into());
+                }
+                if frame == 0 {
+                    let mut commands = physics.commands();
+                    commands.set_force_source(source, Vec3::ZERO, Vec3::Y);
+                    submitted = Some(physics.try_submit(commands)?);
+                }
+                if let Some(result) = results.try_result()? {
+                    if Some(result.batch_id) != submitted {
+                        return Err("unexpected batch result".into());
+                    }
+                    result.result?;
+                    acknowledged = true;
+                }
+                Ok(())
+            };
+            physics_failure = poll().err();
         }
         let snapshot = physics.snapshot();
         if let Some(state) = snapshot.body(body) {
@@ -54,6 +71,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         // Represents other host work; it does not wait on the physics service.
         std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // Only the control path joins the service or reports a terminal error.
+    if let Some(error) = physics_failure {
+        control.block_on(simulation.stop())?;
+        return Err(error);
     }
 
     let velocity_before_gravity = control.block_on(async {

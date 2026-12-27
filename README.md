@@ -14,6 +14,10 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 Set the path to `crates/kapitsa` according to your project's location. The example below requires a Tokio runtime and the `service` feature.
 
+For a game loop that keeps rendering during physics recovery, see the
+[nonblocking host example](crates/kapitsa/examples/resilient_host.rs) and
+[watchdog and recovery settings](docs/runtime.md#step-watchdog).
+
 ## Creating and Controlling a Simulation
 
 ```rust

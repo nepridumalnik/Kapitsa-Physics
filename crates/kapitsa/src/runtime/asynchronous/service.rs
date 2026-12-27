@@ -174,6 +174,7 @@ pub struct SimulationBuilder {
     oriented_aerodynamic_cavities: bool,
     config: SimulationConfig,
     invalid_worker_count: bool,
+    step_timeout: Option<Duration>,
     time_horizon: Option<Duration>,
     central_gravity: Option<kapitsa_core::gravity::CentralGravity>,
 }
@@ -288,6 +289,13 @@ impl SimulationBuilder {
         self
     }
 
+    /// Sets the watchdog deadline from dispatch to receipt of one step, including
+    /// queue time. Disabled by default. Expiry permanently stops this world.
+    pub fn step_timeout(mut self, timeout: Duration) -> Self {
+        self.step_timeout = Some(timeout);
+        self
+    }
+
     /// Limits the number of workers used by this simulation.
     pub fn max_workers(mut self, workers: usize) -> Self {
         self.invalid_worker_count = workers == 0;
@@ -316,6 +324,7 @@ impl SimulationBuilder {
             world.set_mesh_pressure_model(model);
         }
         let mut simulation = Simulation::new_with_world(world, self.config)?;
+        simulation.configure_watchdog(self.step_timeout)?;
         simulation.set_time_horizon(self.time_horizon);
         simulation.start()?;
         Ok(simulation)
@@ -372,6 +381,7 @@ impl SimulationBuilder {
             StepRunner::new_with_executor(world, self.config, RayonExecutor::from_pool(pool))?;
         let mut simulation = Simulation::from_runner(runner, runtime)?;
         simulation.owned_runtime = owned_runtime;
+        simulation.configure_watchdog(self.step_timeout)?;
         simulation.set_time_horizon(self.time_horizon);
         simulation.start()?;
         Ok(simulation)
@@ -528,6 +538,23 @@ impl Simulation {
         })
     }
 
+    fn configure_watchdog(&mut self, timeout: Option<Duration>) -> Result<(), Error> {
+        if timeout
+            .is_some_and(|limit| limit.is_zero() || Instant::now().checked_add(limit).is_none())
+        {
+            return Err(Error::new(
+                ErrorKind::Validation,
+                "step timeout must be a positive representable duration",
+            ));
+        }
+        let runner = self
+            .simulation
+            .as_mut()
+            .ok_or(SimulationError::TaskRequiresStop)?;
+        runner.step_timeout = timeout;
+        Ok(())
+    }
+
     /// Starts clock-driven stepping on the configured Tokio runtime.
     pub fn start(&mut self) -> Result<(), Error> {
         if let Some(task) = &self.task {
@@ -622,7 +649,11 @@ impl Simulation {
                 *metrics = simulation.metrics().clone();
                 metrics.copy_runtime_diagnostics_from(&previous);
                 metrics.requested_time_multiplier = requested_multiplier;
-                metrics.actual_time_multiplier = actual_multiplier;
+                metrics.actual_time_multiplier = if metrics.watchdog_expired {
+                    0.0
+                } else {
+                    actual_multiplier
+                };
                 metrics.adaptive_step_limited = adaptive_step_limited;
                 metrics.load_speed_factor = load_speed_factor;
                 metrics.recovery_status = recovery_status;
@@ -1297,7 +1328,7 @@ async fn run_simulation_loop(
                     attempted_step,
                     step_error_for_result(&error),
                 );
-                if resilient {
+                if resilient || simulation.metrics().watchdog_expired {
                     metrics.send_modify(|value| {
                         value.recovery_status = RecoveryStatus::Fatal(step_error_for_result(&error))
                     });
@@ -2019,6 +2050,104 @@ mod chunk_tests;
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn watchdog_detaches_stalled_worker_and_rejects_late_publication()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+        for resilient in [true, false] {
+            let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build()?);
+            let mut builder = Simulation::builder()
+                .frequency(100)
+                .time_horizon(Duration::ZERO)
+                .step_timeout(Duration::from_millis(100));
+            if resilient {
+                builder = builder
+                    .time_step_policy(TimeStepPolicy::Adaptive(AdaptiveTimeStepConfig::default()))
+                    .step_recovery_policy(StepRecoveryPolicy::Resilient(
+                        crate::runtime::RecoveryConfig::default(),
+                    ));
+            }
+            let mut simulation = builder
+                .spawn_on_tokio_and_rayon(&tokio::runtime::Handle::current(), pool.clone())?;
+            let client = simulation.client();
+            let id = client.add_body(dynamic_body()).await?;
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            assert!(!simulation.metrics().watchdog_expired);
+            simulation.stop().await?;
+            let (entered, entered_rx) = oneshot::channel();
+            let (release, release_rx) = mpsc::channel();
+            simulation
+                .simulation
+                .as_mut()
+                .ok_or("runner")?
+                .gate_next_step(entered, release_rx);
+            simulation.set_time_horizon(Some(Duration::from_millis(10)));
+            simulation.start()?;
+            let original = client.snapshot();
+            let mut results = client.subscribe_batch_results();
+            let mut applied = client.commands();
+            applied.apply_impulse(id, Vec3::X);
+            let first = client.try_submit(applied)?;
+            tokio::time::timeout(Duration::from_secs(2), entered_rx).await??;
+            let mut queued = client.commands();
+            queued.apply_impulse(id, Vec3::Y);
+            let second = client.try_submit(queued)?;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while simulation.state() != SimulationState::Error {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
+            let metrics = simulation.metrics();
+            assert!(metrics.watchdog_expired);
+            assert!(matches!(metrics.recovery_status, RecoveryStatus::Fatal(_)));
+            assert_eq!(metrics.total_attempts, 1);
+            assert_eq!(metrics.total_steps, 0);
+            let failed = results.try_result()?.ok_or("missing applied result")?;
+            assert_eq!(failed.batch_id, first);
+            assert_eq!(
+                failed.result.err().ok_or("missing failure")?.failed_step(),
+                Some(1)
+            );
+            let rejected = results.try_result()?.ok_or("missing queued result")?;
+            assert_eq!(rejected.batch_id, second);
+            assert_eq!(
+                rejected
+                    .result
+                    .err()
+                    .ok_or("missing rejection")?
+                    .failed_step(),
+                None
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), simulation.stop())
+                    .await?
+                    .is_err()
+            );
+            assert!(simulation.start().is_err());
+            release.send(())?;
+            let (done, completed) = oneshot::channel();
+            pool.spawn(move || {
+                let _ = done.send(());
+            });
+            tokio::time::timeout(Duration::from_secs(1), completed).await??;
+            assert!(Arc::ptr_eq(&original, &client.snapshot()));
+            assert_eq!(simulation.metrics().total_steps, 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn watchdog_rejects_invalid_deadlines() {
+        for limit in [Duration::ZERO, Duration::MAX] {
+            let started = Simulation::builder()
+                .max_workers(1)
+                .step_timeout(limit)
+                .spawn_on_tokio(&tokio::runtime::Handle::current());
+            assert!(started.is_err());
+        }
+    }
+
     #[test]
     fn host_can_poll_two_services_with_one_blocking_slot() -> Result<(), Box<dyn std::error::Error>>
     {
