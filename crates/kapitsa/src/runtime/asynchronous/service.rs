@@ -554,6 +554,7 @@ impl Simulation {
                 simulation.metrics().total_steps,
                 self.simulation_time,
             );
+            snapshot.set_isolated_bodies(simulation.isolated_bodies());
             snapshot.set_revision(next_publication_revision(&self.snapshot_tx)?);
             Arc::new(snapshot)
         };
@@ -884,6 +885,7 @@ async fn run_simulation_loop(
                 }
                 let world = simulation.world().map_err(SimulationError::from)?;
                 let mut snapshot = PhysicsSnapshot::from_world(world, step, *simulation_time);
+                snapshot.set_isolated_bodies(simulation.isolated_bodies());
                 snapshot.set_revision(revision);
                 snapshots.send_replace(Arc::new(snapshot));
                 publish_command_results(commands, events);
@@ -964,6 +966,7 @@ async fn run_simulation_loop(
             }
             let world = simulation.world().map_err(SimulationError::from)?;
             let mut snapshot = PhysicsSnapshot::from_world(world, step, *simulation_time);
+            snapshot.set_isolated_bodies(simulation.isolated_bodies());
             snapshot.set_revision(revision);
             snapshots.send_replace(Arc::new(snapshot));
             publish_command_results(commands, events);
@@ -1212,7 +1215,7 @@ async fn run_simulation_loop(
                 {
                     let retries = retry.as_ref().map_or(0, |(_, count, _)| *count);
                     let class = classify(cause, simulation.config().error_policy, *intact_worker);
-                    let decision = decide(
+                    let mut decision = decide(
                         class,
                         physics_step,
                         physics_step,
@@ -1220,6 +1223,13 @@ async fn run_simulation_loop(
                         retries,
                         config.max_retries,
                     );
+                    if decision == RetryDecision::Blocked
+                        && config.isolate_independent_islands
+                        && retries < config.max_retries
+                        && simulation.engine_mut()?.isolate(cause)
+                    {
+                        decision = RetryDecision::Retry(physics_step);
+                    }
                     match decision {
                         RetryDecision::Retry(next) => {
                             retry = Some((next, retries + 1, cause.clone()));
@@ -1315,6 +1325,7 @@ async fn run_simulation_loop(
                 }
             };
             snapshot.rebuild(world, simulation.metrics().total_steps, *simulation_time);
+            snapshot.set_isolated_bodies(simulation.isolated_bodies());
             snapshot.set_revision(revision);
             let previous_snapshot = snapshots.send_replace(Arc::new(snapshot));
             PhysicsSnapshot::recycle(previous_snapshot, &mut reusable_snapshot);
@@ -1758,6 +1769,11 @@ fn apply_queued_commands(
             }
         }
         processed_commands += command_count;
+    }
+    if mutated {
+        // Commands may have repaired the failure or joined two components.
+        // Re-evaluate the entire world before admitting any new isolated step.
+        simulation.engine_mut()?.clear_isolation();
     }
     Ok(mutated)
 }
@@ -3705,6 +3721,71 @@ mod tests {
         .await?;
         assert!(client.snapshot().simulation_time() > Duration::ZERO);
         simulation.stop().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn independent_failure_keeps_flying_and_corrective_input_rejoins()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut settings = config(100);
+        settings.time_step_policy = TimeStepPolicy::Adaptive(AdaptiveTimeStepConfig::default());
+        settings.step_recovery_policy = StepRecoveryPolicy::Resilient(
+            crate::runtime::RecoveryConfig::builder()
+                .isolate_independent_islands(true)
+                .build(),
+        );
+        let mut simulation = Simulation::new_from_config(settings)?;
+        let world = simulation
+            .simulation
+            .as_mut()
+            .ok_or("runner")?
+            .world_mut()?;
+        let mut bad = RigidBody::new_kinematic(Transform::new(
+            Vec3::X * f64::MAX,
+            kapitsa_math::Quat::IDENTITY,
+        )?);
+        bad.set_linear_velocity(Vec3::X * f64::MAX)?;
+        let id = world.add_body(bad)?;
+        let mut good = dynamic_body();
+        good.set_linear_velocity(Vec3::Y)?;
+        let flying = world.add_body(good)?;
+        let client = simulation.client();
+        simulation.set_time_horizon(Some(Duration::from_millis(20)));
+        simulation.start()?;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while client.snapshot().simulation_time() < Duration::from_millis(20) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        let snapshot = client.snapshot();
+        assert_eq!(snapshot.isolated_bodies(), &[id]);
+        assert_eq!(
+            snapshot.body(id).ok_or("isolated")?.linear_velocity().x,
+            f64::MAX
+        );
+        assert!(
+            snapshot
+                .body(flying)
+                .ok_or("moving")?
+                .transform()
+                .translation()
+                .y
+                > 0.0
+        );
+        assert_eq!(simulation.metrics().total_rejections, 1);
+        client.set_linear_velocity(id, Vec3::ZERO).await?;
+        assert!(client.snapshot().isolated_bodies().is_empty());
+        simulation.set_time_horizon(Some(Duration::from_millis(30)));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while client.snapshot().step() <= snapshot.step() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        simulation.stop().await?;
+        assert_eq!(simulation.metrics().total_rejections, 1);
+        assert_eq!(snapshot.isolated_bodies(), &[id]);
         Ok(())
     }
 

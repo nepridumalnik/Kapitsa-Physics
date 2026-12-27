@@ -185,6 +185,20 @@ published loads. Automatic weld splitting and pending or managed cooking can cha
 topology or signal external consumers, so a worker failure there is fatal. Lost
 ownership is always fatal. `worker_restarts` counts executor replacements.
 
+### Optional island isolation
+
+`RecoveryConfig::builder().isolate_independent_islands(true).build()` lets
+realtime worlds retry a rejected step with a failing joint component held at
+its prior state. Only typed local integration overflow, gravity singularity or
+overflow, force-source overflow and selected body model errors qualify. The
+entire enabled joint component must be free of colliders, clusters and static
+anchors, with other moving bodies outside it. Unknown or global errors, strict
+worlds and uncertain topology retain the normal blocking or fatal policy.
+Isolation consumes the same retry budget. No forces are consumed by held bodies.
+`snapshot.isolated_bodies()` lists their IDs. Simulation time still progresses
+for other bodies. A successful mutation clears isolation for reevaluation,
+without integrating missed time. Check `metrics.last_failure` for the cause.
+
 Commands are applied once at a boundary, not replayed on retries. A one-shot force
 survives rejected attempts until a successful step consumes it; persistent sources
 act on each committed interval. Rejected atomic batches have no partial effect.

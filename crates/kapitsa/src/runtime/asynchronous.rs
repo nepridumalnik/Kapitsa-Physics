@@ -212,12 +212,23 @@ impl StepRunner {
         }
     }
 
-    fn world_mut(&mut self) -> Result<&mut PhysicsWorld, StepRunnerError> {
+    fn engine_mut(&mut self) -> Result<&mut StepEngine<RayonExecutor>, StepRunnerError> {
         match &mut self.state {
-            EngineState::Available(engine) => Ok(engine.world_mut()),
+            EngineState::Available(engine) => Ok(engine),
             EngineState::InFlight { .. } => Err(StepRunnerError::WorldUnavailable),
             EngineState::Lost => Err(StepRunnerError::WorldLost),
         }
+    }
+
+    fn isolated_bodies(&self) -> &[kapitsa_core::world::BodyId] {
+        match &self.state {
+            EngineState::Available(engine) => engine.isolated_bodies(),
+            _ => &[],
+        }
+    }
+
+    fn world_mut(&mut self) -> Result<&mut PhysicsWorld, StepRunnerError> {
+        Ok(self.engine_mut()?.world_mut())
     }
 
     fn config(&self) -> &SimulationConfig {

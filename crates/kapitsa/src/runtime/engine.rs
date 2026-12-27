@@ -197,6 +197,24 @@ impl<E: StepExecutor> StepEngine<E> {
         self.bucket_buffers.clear();
     }
 
+    pub(super) fn isolated_bodies(&self) -> &[kapitsa_core::world::BodyId] {
+        self.checkpoint
+            .as_ref()
+            .map_or(&[], |checkpoint| checkpoint.isolated_bodies())
+    }
+
+    pub(super) fn clear_isolation(&mut self) {
+        if let Some(checkpoint) = &mut self.checkpoint {
+            checkpoint.clear_isolation();
+        }
+    }
+
+    pub(super) fn isolate(&mut self, cause: &Error) -> bool {
+        self.checkpoint
+            .as_mut()
+            .is_some_and(|checkpoint| checkpoint.isolate(&self.world, cause))
+    }
+
     fn advance(&mut self, dt: f64, workers: usize, buckets: Option<usize>) -> Result<(), Error> {
         let shards = buckets.map(|count| &mut self.bucket_buffers[..count]);
         if matches!(

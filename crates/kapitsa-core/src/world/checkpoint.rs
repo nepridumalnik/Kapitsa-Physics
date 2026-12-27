@@ -1,10 +1,12 @@
 //! In-place checkpoint of a full step. No public restore operation can mix
 //! world identities or rewind an already acknowledged command.
 use super::*;
+mod isolation;
 
 #[derive(Default)]
 pub struct StepCheckpoint {
     motions: Vec<BodyMotion>,
+    isolation: isolation::Isolation,
     joints: DensePool<JointEntry>,
     collision: Option<Box<CollisionSystem>>,
     step_diagnostics: StepDiagnostics,
@@ -31,7 +33,15 @@ impl StepCheckpoint {
     // cluster topology) stays in its owning world and is read-only during
     // this attempt. Jobs with external completion signals cannot be replayed.
     fn capture(&mut self, world: &PhysicsWorld) -> bool {
-        if world.automatic_weld_failure.is_some()
+        if !Self::stable_topology(world) {
+            return false;
+        }
+        self.capture_state(world);
+        true
+    }
+
+    fn stable_topology(world: &PhysicsWorld) -> bool {
+        !(world.automatic_weld_failure.is_some()
             || world
                 .pending_shapes
                 .as_ref()
@@ -39,10 +49,10 @@ impl StepCheckpoint {
             || world
                 .managed_shapes
                 .as_ref()
-                .is_some_and(|jobs| !jobs.is_empty())
-        {
-            return false;
-        }
+                .is_some_and(|jobs| !jobs.is_empty()))
+    }
+
+    fn capture_state(&mut self, world: &PhysicsWorld) {
         self.motions.clear();
         self.motions
             .extend(world.bodies.iter().map(|(_, entry)| entry.body.motion()));
@@ -77,7 +87,6 @@ impl StepCheckpoint {
             .clone_from(&world.cluster_load_welds_published);
         self.owner_pressure.clone_from(&world.owner_pressure);
         self.joint_events.clone_from(&world.joint_events);
-        true
     }
 
     fn restore(&mut self, world: &mut PhysicsWorld) -> bool {
@@ -167,10 +176,17 @@ impl StepCheckpoint {
         workers: usize,
         shards: Option<&mut [Vec<BodyStep>]>,
     ) -> (Result<(), Error>, bool) {
-        self.attempt(world, |world| match shards {
+        if !self.isolation.suspend(world) {
+            return (Err(StepError::InvalidStepResults.into()), false);
+        }
+        let outcome = self.attempt(world, |world| match shards {
             Some(shards) => world.step_with_shards(dt, shards, executor, workers),
             None => world.step_with_executor(dt, executor, workers),
-        })
+        });
+        if !self.isolation.resume(world) {
+            return (Err(StepError::InvalidStepResults.into()), false);
+        }
+        outcome
     }
 
     fn attempt(
